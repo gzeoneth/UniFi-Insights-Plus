@@ -6,6 +6,7 @@ import './eventComparison.css'
 
 const FIELDS = [
   ['Event type', 'log_type'], ['Action', 'rule_action'], ['Direction', 'direction'],
+  ['Occurrences', 'occurrence_count'], ['Last seen', 'last_seen_at'],
   ['Source IP', 'src_ip'], ['Source port', 'src_port'], ['Source device', 'src_device_name'],
   ['Destination IP', 'dst_ip'], ['Destination port', 'dst_port'], ['Destination device', 'dst_device_name'],
   ['Protocol', 'protocol'], ['Service', 'service_name'], ['Rule', 'rule_name'], ['Rule description', 'rule_desc'],
@@ -29,6 +30,7 @@ function present(key, value) {
 function compare(rows) {
   const fields = []
   for (const [title, key] of FIELDS) {
+    if (key === 'occurrence_count' && !rows.some(row => row.occurrence_count > 1)) continue
     const values = rows.map(row => present(key, row[key]))
     if (values.every(value => value === null)) continue
     fields.push({ title, key, values, differs: values.some(value => value !== values[0]) })

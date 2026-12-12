@@ -15,6 +15,8 @@ import time
 import uuid
 from contextlib import contextmanager
 
+from spool_codec import decode_record, encode_payload
+
 
 def positive_env(name, default, maximum):
     """Bound memory/disk settings even when environment input is mistaken."""
@@ -57,6 +59,9 @@ class RetrySpool:
         self._lock = threading.RLock()
         self._metrics_lock = threading.Lock()
         self._operations = {}
+        self._compression_enabled = os.getenv('INGEST_SPOOL_COMPRESSION', 'true').strip().lower() in (
+            '1', 'yes', 'true', 'on')
+        self._compressed_rows = self._original_bytes = self._encoded_bytes = 0
         self._cache_kib = positive_env('INGEST_SPOOL_CACHE_KIB', 16384, 65536)
         self._head_max_bytes = positive_env('INGEST_SPOOL_HEAD_CACHE_BYTES', 1024 * 1024, 8 * 1024 * 1024)
         self._head_max_rows = 512
@@ -109,6 +114,10 @@ class RetrySpool:
         self._state = {'rows': self.rows, 'bytes': self.bytes,
                        'max_rows': self.max_rows, 'max_bytes': self.max_bytes,
                        'oldest_at': self._oldest_at,
+                       'compression_enabled': self._compression_enabled,
+                       'compressed_rows': self._compressed_rows,
+                       'original_bytes': self._original_bytes,
+                       'encoded_bytes': self._encoded_bytes,
                        'stored_rows': self.rows + len(self._deferred_acks),
                        'ack_pending_rows': len(self._deferred_acks),
                        'ack_pending_bytes': self._deferred_ack_bytes,
@@ -296,19 +305,27 @@ class RetrySpool:
                     existing.update(row[0] for row in self.conn.execute(
                         f'SELECT ingest_id FROM pending WHERE ingest_id IN ({placeholders})', chunk))
                 inserts = []
+                compressed_rows = original_bytes = encoded_bytes = 0
                 for row in rows:
                     try:
                         payload = json.dumps(row, default=_json_value, separators=(',', ':'))
                     except (ValueError, TypeError):
                         rejected += 1
                         continue
-                    length = len(payload.encode('utf-8'))
+                    # dumps uses ASCII escapes. Capacity and acknowledgements
+                    # retain logical sizes even for compressed BLOBs.
+                    length = len(payload)
                     if row['ingest_id'] in existing:
                         accepted.append(row)
                         continue
                     if count >= self.max_rows or size + length > self.max_bytes:
                         rejected += 1
                         continue
+                    if self._compression_enabled:
+                        payload = encode_payload(payload)
+                    original_bytes += length
+                    encoded_bytes += len(payload)
+                    compressed_rows += isinstance(payload, bytes)
                     created_at = time.time()
                     inserts.append((row['ingest_id'], payload, length, created_at))
                     existing.add(row['ingest_id'])
@@ -328,6 +345,9 @@ class RetrySpool:
                 self._rollback()
                 raise
             self._clear_deferred_acks()
+            self._compressed_rows += compressed_rows
+            self._original_bytes += original_bytes
+            self._encoded_bytes += encoded_bytes
             self.rows, self.bytes, self._oldest_at = count, size, oldest_at
             self._maintenance('stage')
             return accepted, rejected
@@ -348,12 +368,13 @@ class RetrySpool:
             else:
                 # Serialized immutable cache: mutations to returned rows cannot
                 # corrupt retries. Page cache handles rows beyond this RAM cap.
-                fetched = self.conn.execute('''SELECT payload, attempts, next_retry_at,ingest_id FROM pending
+                fetched = self.conn.execute('''SELECT payload, attempts, next_retry_at, ingest_id, payload_bytes
+                    FROM pending
                     ORDER BY rowid LIMIT ?''', (limit + len(self._deferred_acks),)).fetchall()
-                result = [row[:3] for row in fetched if row[3] not in self._deferred_acks][:limit]
+                result = [row for row in fetched if row[3] not in self._deferred_acks][:limit]
                 cached, cached_bytes = [], 0
                 for row in result[:self._head_max_rows]:
-                    length = len(row[0].encode('utf-8'))
+                    length = len(row[0]) if isinstance(row[0], bytes) else len(row[0].encode('utf-8'))
                     if cached_bytes + length > self._head_max_bytes:
                         break
                     cached.append(row)
@@ -368,7 +389,8 @@ class RetrySpool:
             if row[2] > now:
                 break
             due.append(row)
-        return [json.loads(row[0]) for row in due], any(row[1] > 0 for row in due)
+        records = [decode_record(row[0], row[4], row[3]) for row in due]
+        return records, any(row[1] > 0 for row in due)
 
     def acknowledge(self, attempted, retryable, now=None, defer_success=False):
         """Remove committed events or persist capped retry backoff.

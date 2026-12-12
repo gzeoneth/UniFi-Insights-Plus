@@ -95,6 +95,9 @@
 .ops-screen details[open] { padding-bottom: var(--ops-pad); }
 .ops-diagnostics { margin: 14px 0; }
 .ops-diagnostics dd:first-of-type { font-size: 16px; }
+.ops-writes .ops-note { text-wrap: pretty; }
+.ops-writes .ops-strip .ops-note { text-wrap: balance; }
+.ops-writes .ops-diagnostics dd:first-of-type { font-size: 18px; }
 .ops-screen th, .ops-screen td { padding: 8px; }
 
 .ops-filters select { text-align: left; }

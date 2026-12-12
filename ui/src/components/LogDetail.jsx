@@ -8,6 +8,10 @@ import CopyButton from './CopyButton'
 import { identityDescription, PORT_SERVICE_DESCRIPTION } from '../lib/identityPresentation'
 
 const TEAL = 'text-teal-500 hover:text-teal-400'
+const groupTime = new Intl.DateTimeFormat('en-GB', {
+  day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+  second: '2-digit', fractionalSecondDigits: 3,
+})
 
 /** Rule Logging text for a log whose only matching policy has no id (#112):
  *  policy name first, and the docs phrase in the backend message as a link. */
@@ -144,6 +148,25 @@ export default function LogDetail({ log, hiddenColumns = new Set() }) {
   }
 
   const sections = []
+  const grouped = displayLog.occurrence_count > 1
+
+  if (grouped) {
+    sections.push(
+      <section key="group" aria-label="Grouped events" className="col-span-full rounded-lg bg-[var(--accent-soft)] p-3">
+        <h3 className="font-semibold text-sm">{displayLog.occurrence_count.toLocaleString()} events grouped into one row</h3>
+        <dl className="grid sm:grid-cols-2 gap-2 my-2 text-xs">
+          {[['First seen', displayLog.timestamp], ['Last seen', displayLog.last_seen_at]].map(([label, ts]) => (
+            <div key={label}>
+              <dt className="muted">{label}</dt>
+              <dd className="tabular-nums">{Number.isFinite(Date.parse(ts))
+                ? <time dateTime={ts} title={ts}>{groupTime.format(new Date(ts))}</time> : 'Unknown'}</dd>
+            </div>
+          ))}
+        </dl>
+        <p className="text-xs">Summaries count this group once. Only the first raw message is retained.</p>
+      </section>
+    )
+  }
 
   if (displayLog.event_source === 'unifi_ips') {
     const action = { block: 'Blocked', allow: 'Allowed' }[displayLog.rule_action] || 'Unknown'
@@ -588,7 +611,7 @@ export default function LogDetail({ log, hiddenColumns = new Set() }) {
       {/* Raw log */}
       <div>
         <div className="flex items-center gap-1">
-          <span className="text-gray-400 text-xs">Raw log</span>
+          <span className="text-gray-400 text-xs">{grouped ? 'Representative raw log' : 'Raw log'}</span>
           {displayLog.raw_log && <CopyButton text={displayLog.raw_log} color={TEAL} />}
         </div>
         <pre className="text-[12px] text-gray-100 mt-1 whitespace-pre-wrap break-all leading-relaxed bg-gray-950 rounded p-2 border border-gray-800">

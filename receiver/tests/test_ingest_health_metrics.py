@@ -214,3 +214,23 @@ def test_untrusted_collection_classification_is_recomputed(read_snapshot):
     assert result['collection']['attention_required'] is True
     assert result['collection']['attention_reasons'] == ['backlog_lag']
     assert result['collection']['lag_threshold_seconds'] == 10.0
+
+
+def test_receiver_write_metrics_are_allowlisted_and_legacy_is_unknown(read_snapshot):
+    assert read_snapshot()['writes']['commit_count'] is None
+    snapshot = read_snapshot(
+        writes={'commit_count': 2, 'commit_mean_ms': 'private', 'commit_last_ms': 4,
+                'wal_rows': 9, 'wal_bytes_per_row': 123, 'rollup_enabled': True,
+                'grouped_events': 3, 'rules': ['private']},
+        delivery={'effective_interval_seconds': 3, 'adaptive_enabled': 'private'},
+        spool={'compression_enabled': True, 'encoded_bytes': 10, 'original_bytes': 20,
+               'compressed_rows': 1, 'dictionary': 'private'})
+    assert snapshot['writes']['commit_count'] == 2
+    assert snapshot['writes']['commit_mean_ms'] is None
+    assert snapshot['writes']['wal_bytes_per_row'] == 123
+    assert snapshot['writes']['rollup_enabled'] is True
+    assert snapshot['delivery']['effective_interval_seconds'] == 3
+    assert snapshot['delivery']['adaptive_enabled'] is None
+    assert snapshot['spool']['compression_enabled'] is True
+    assert snapshot['spool']['encoded_bytes'] == 10
+    assert 'private' not in json.dumps(snapshot)

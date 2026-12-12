@@ -84,6 +84,8 @@ These aggregations still inspect the selected time window. A top-200 result does
 
 ## Ingestion
 
+In .18, [write diagnostics and delivery settings](ingest-writes.md) describe compression, the adaptive hold, optional grouping, how to compare measurements and how to downgrade safely.
+
 UDP reception, parsing/staging and database delivery have separate workers. A slow PostgreSQL batch no longer holds up the worker writing new records to the SQLite retry spool. Staging and acknowledgement retain durable SQLite commits, and database commits remain synchronous before spool acknowledgement. Ingest IDs prevent duplicate rows after a retry or crash following a database commit.
 
 Version `.7` uses SQLite WAL with `synchronous=FULL`, batched insert/delete/lookups, and a bounded cache of committed retry payloads. It removes an unused retry-time index: delivery uses FIFO row order instead. WAL reduces journal creation and synchronization overhead while preserving durable admission. The page cache defaults to 16 MiB; the head cache holds at most 512 rows and 1 MiB of serialized payloads, plus Python object overhead. Cached payloads are decoded into independent rows for each delivery attempt.
@@ -105,7 +107,10 @@ The in-memory queue and the current uncommitted batch remain volatile. The disk 
 | `INGEST_BATCH_SIZE` | `200` | Maximum records per durable staging batch; capped at 1,000 |
 | `INGEST_FLUSH_INTERVAL_SECONDS` | `1.0` | Flush partial staging batches; valid values are bounded to 0.05–5 seconds |
 | `INGEST_DELIVERY_BATCH_SIZE` | `1000` | Maximum already-durable records in one PostgreSQL delivery transaction; capped at 1,000 |
-| `INGEST_DELIVERY_FLUSH_INTERVAL_SECONDS` | `2.0` | Coalesce partial durable batches before database delivery; bounded to 0.05–5 seconds |
+| `INGEST_DELIVERY_FLUSH_INTERVAL_SECONDS` | `2.0` | Base hold for partial durable batches, bounded to 0.05–5 seconds |
+| `INGEST_ADAPTIVE_DELIVERY` | `true` | Extend the base hold by up to one second after sustained slow commits |
+| `INGEST_SPOOL_COMPRESSION` | `true` | Lossless per-record compression of the temporary queue |
+| `INGEST_ROLLUP_RULES` | `[]` | Optional grouping of selected repeated UDP permits, with loss of individual messages |
 | `INGEST_QUEUE_CAPACITY` | `16384` | Maximum volatile intake messages; up to 128 MiB of UDP payload plus Python overhead at the 8 KiB receive limit |
 | `INGEST_SPOOL_MAX_ROWS` | `100000` | Maximum disk-spool records |
 | `INGEST_SPOOL_MAX_BYTES` | `67108864` | Maximum disk-spool payload bytes |
@@ -116,7 +121,7 @@ Version `.10` separates PostgreSQL delivery from durable staging. Small staged b
 
 The configured delivery size is a ceiling. A retryable database failure or a database call lasting at least ten seconds halves the effective size, down to 50 rows (or the configured size if smaller). Four consecutive full, successful calls under two seconds double it toward the ceiling. Partial batches, rejected rows and moderately slow calls reset that recovery streak. Only database-call time affects adaptation; SQLite cleanup time does not. Health exposes `delivery.effective_batch_size` alongside the configured ceiling. This avoids repeatedly retrying the same large batch when storage is slow, but cannot guarantee progress through a persistent database outage.
 
-Larger transactions amortize commit cost but do not remove per-row heap/index writes. Queue and spool capacity absorb a burst; they do not fix sustained intake exceeding delivery. Compare received, staged and inserted rates over a representative busy period before increasing limits. Spool byte limits describe stored payloads, not an exact bound on SQLite filesystem usage.
+Larger transactions amortize commit cost but do not remove per-row heap/index writes. Queue and spool capacity absorb a burst; they do not fix sustained intake exceeding delivery. Compare received, staged and inserted rates over a representative busy period before increasing limits. Spool byte limits describe original JSON payloads, not an exact bound on SQLite filesystem usage.
 
 For embedded PostgreSQL, the optional [buffering profile](postgresql.md) increases shared buffers and spreads checkpoints over a larger WAL budget. It applies at controlled startup to existing clusters. It preserves durable commits and is disabled by default. Unchanged JSON configuration writes also retain their existing heap row and modification time; polling timestamps and actual changed values still update. No log indexes or raw fields are removed automatically.
 

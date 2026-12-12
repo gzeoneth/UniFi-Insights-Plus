@@ -33,6 +33,8 @@ from enrichment import Enricher
 from ingest_queue import RetrySpool, positive_env
 from ingest_metrics import IngestMetrics, bounded_seconds_env
 from ingest_health import collection_state
+from write_metrics import DeliveryWindow, WriteMetrics
+from event_rollup import EventRollup
 from ingest_runtime import DEFAULT_QUEUE_CAPACITY, status_path
 from backfill import BackfillTask
 from blacklist import BlacklistFetcher
@@ -138,6 +140,9 @@ class SyslogReceiver:
         self._delivery_fast_successes = 0
         self._delivery_batch_deadline = None
         self._metrics = IngestMetrics()
+        self._writes = WriteMetrics()
+        self._delivery_window = DeliveryWindow()
+        self._rollup = EventRollup.from_env()
         self.last_flush = time.monotonic()
         self.last_heartbeat = time.time()
         self.last_receive_time = 0.0
@@ -150,7 +155,7 @@ class SyslogReceiver:
             'received', 'parsed', 'filtered', 'failed', 'staged', 'inserted', 'duplicates',
             'flush_errors', 'dropped', 'parse_exceptions', 'enrich_exceptions',
             'queue_dropped', 'spool_dropped', 'spool_errors', 'delivery_attempts', 'retry_attempts',
-            'shutdown_dropped',
+            'shutdown_dropped', 'grouped_events',
         ), 0)
         self.queue = queue.Queue(maxsize=positive_env('INGEST_QUEUE_CAPACITY', DEFAULT_QUEUE_CAPACITY, 65536))
         self._worker = None
@@ -426,7 +431,10 @@ class SyslogReceiver:
                 return
             try:
                 started = time.monotonic()
-                parsed = self.enricher.enrich(dict(parsed), defer_network=True)
+                if self._rollup.needs_policy(parsed):
+                    parsed = self.enricher.enrich(dict(parsed), defer_network=True, verify_permit=True)
+                else:
+                    parsed = self.enricher.enrich(dict(parsed), defer_network=True)
             except Exception:
                 self._count('enrich_exceptions')
                 self._warn_rate_limited('enrich_exceptions', addr, raw_log)
@@ -464,7 +472,20 @@ class SyslogReceiver:
         try:
             with self._worker_phase('producer', 'spool_stage'):
                 self._ensure_spool()
-                accepted, rejected = self._spool.stage(rows)
+                # No extra hold. Only explicitly selected permits can share
+                # a row, and grouping happens once, before durable replay.
+                try:
+                    staged = self._rollup.combine(rows)
+                except Exception:
+                    staged = rows
+                    rate_limited_warning(logger, 'receiver.rollup',
+                                         'Grouping unavailable, storing individual events')
+                accepted, rejected = self._spool.stage(staged)
+            if len(staged) < len(rows):
+                saved = sum((row.get('occurrence_count') or 1) - 1 for row in accepted)
+                self._count('grouped_events', saved)
+                # Capacity drops count original events, even for grouped rows.
+                rejected = len(rows) - len(accepted) - saved
             self._count('staged', len(accepted))
             self._spool_state = self._spool.snapshot()
             self._spool_failed = False
@@ -498,10 +519,12 @@ class SyslogReceiver:
         if not state['rows']:
             self._delivery_batch_deadline = None
             return False
-        remaining = self.delivery_batch_timeout - state['oldest_age_seconds']
+        remaining = self._delivery_window.interval(self.delivery_batch_timeout) - state['oldest_age_seconds']
         now = time.monotonic()
         if (state['rows'] >= self.effective_delivery_batch_size or remaining <= 0
                 or self.consecutive_flush_errors
+                or state['rows'] >= 0.8 * state['max_rows']
+                or state['bytes'] >= 0.8 * state['max_bytes']
                 or (self._delivery_batch_deadline is not None
                     and now >= self._delivery_batch_deadline)):
             self._delivery_batch_deadline = None
@@ -557,6 +580,7 @@ class SyslogReceiver:
         started = time.monotonic()
         rejected = 0
         db_seconds = 0.0
+        commit_ms = None
         try:
             with self._worker_phase('delivery', 'db_insert'):
                 db_started = time.monotonic()
@@ -575,14 +599,19 @@ class SyslogReceiver:
                 raise TypeError('Database did not return an InsertResult')
             self._count('inserted', result.inserted)
             self._count('duplicates', getattr(result, 'duplicates', 0))
-            rejected = result.dropped
+            rejected = result.dropped + getattr(result, 'dropped_repeats', 0)
             retryable = result.retryable
+            commit_ms = getattr(result, 'commit_ms', None)
+            self._writes.record(result)
         except Exception:
             retryable = rows
             rate_limited_warning(logger, 'receiver.db_insert',
                                  "Database insert failed; %d rows remain in durable spool", len(rows), exc_info=True)
         finally:
             self._metrics.observe('db_insert', started)
+        self._delivery_window.observe(
+            commit_ms, partial=len(rows) < self.effective_delivery_batch_size,
+            failed=bool(retryable or rejected or retrying or db_seconds >= 10))
         self._adjust_delivery_batch_size(len(rows), retryable, rejected, db_seconds)
         if retryable:
             rate_limited_warning(logger, 'receiver.db_retry',
@@ -656,7 +685,11 @@ class SyslogReceiver:
                       if batch_started is not None else None},
             'delivery': {'batch_size': self.delivery_batch_size,
                          'effective_batch_size': self.effective_delivery_batch_size,
-                         'flush_interval_seconds': self.delivery_batch_timeout},
+                         'flush_interval_seconds': self.delivery_batch_timeout,
+                         'adaptive_enabled': self._delivery_window.enabled,
+                         'effective_interval_seconds': self._delivery_window.interval(self.delivery_batch_timeout)},
+            'writes': dict(self._writes.snapshot(), rollup_enabled=self._rollup.enabled,
+                           grouped_events=stats['grouped_events']),
             'retry': {'consecutive_failures': self.consecutive_flush_errors,
                       'next_retry_at': self._db_retry_at},
         }

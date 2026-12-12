@@ -2,8 +2,15 @@
 .git
 .gitignore
 maxmind/*.mmdb
-__pycache__
-*.pyc
+**/__pycache__
+**/*.py[cod]
+**/.DS_Store
+**/.venv
+**/.env
+**/.env.*
+**/.local
+**/*.sqlite*
+**/*.log
 README.md
 ui/node_modules
 ui/dist

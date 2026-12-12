@@ -57,6 +57,7 @@ function columns(hidden, canPin) {
 const LogRow = memo(function LogRow({ log, index, isExpanded, onToggle, hidden, uiSettings, onHideAllow, onPin, pinned, full }) {
   const firewall = log.log_type === 'firewall'
   const action = log.rule_action || log.dhcp_event || log.wifi_event || (firewall ? 'unknown' : '')
+  const grouped = log.occurrence_count > 1
   const type = log.event_source === 'unifi_ips' ? 'UniFi IPS' : TYPE[log.log_type] || log.log_type
   const Direction = DIRECTION[log.direction] || MoveRight
   const info = log.ips_signature || (firewall ? (normalizeRuleDesc(log.rule_desc) || log.rule_name)
@@ -76,7 +77,7 @@ const LogRow = memo(function LogRow({ log, index, isExpanded, onToggle, hidden, 
       <PinButton event={log} pinned={pinned} full={full} onToggle={onPin} rowIndex={index} />
     </td>}
     <td className="log-time">
-      <button type="button" data-index={index} aria-label={'View event ' + log.id} aria-haspopup="dialog" aria-expanded={isExpanded}>
+      <button type="button" data-index={index} aria-label={'View event ' + log.id + (grouped ? `, ${log.occurrence_count} grouped events` : '')} aria-haspopup="dialog" aria-expanded={isExpanded}>
         <ChevronRight size={14} aria-hidden="true" />
         <time dateTime={log.timestamp}>{formatTime(log.timestamp)}<small>{formatDateShort(log.timestamp)}</small></time>
       </button>
@@ -84,7 +85,10 @@ const LogRow = memo(function LogRow({ log, index, isExpanded, onToggle, hidden, 
     <td className="log-event">
       {show('threat') && log.threat_score > 0 && <span className="log-risk-compact" title="AbuseIPDB score">{log.threat_score}%</span>}
       {action && <span className="log-action" data-action={action} title={action}>{action}</span>}
-      <span className={action ? 'log-sub' : ''}>{type}</span>
+      {grouped ? <span className="log-sub log-group" title={`${log.occurrence_count} grouped ${type} events · ${log.timestamp} – ${log.last_seen_at || 'Unknown'}`}>
+        <b aria-hidden="true">×{log.occurrence_count}</b>
+        <span className="sr-only">{log.occurrence_count} grouped {type} events</span><span aria-hidden="true">{type}</span>
+      </span> : <span className={action ? 'log-sub' : ''}>{type}</span>}
     </td>
     <td className="log-source">
       <IPCell ip={log.src_ip} port={log.src_port} deviceName={log.src_device_name} identitySource={log.src_identity_source}

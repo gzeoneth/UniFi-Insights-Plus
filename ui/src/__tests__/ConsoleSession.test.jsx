@@ -40,6 +40,19 @@ afterEach(() => {
   clearConsoleSession()
 })
 
+it.each([['fresh', true, true], ['stale', true, false], ['fresh', false, false]])(
+  'describes grouped totals only when a %s summary confirms grouping is %s', async (status, enabled, shown) => {
+    fetch.mockImplementation(async url => {
+      const path = url.split('?')[0]
+      return response(path === '/api/health' ? { status: 'ok', ingestion: { status, writes: { rollup_enabled: enabled } } } : fixtures[path])
+    })
+    render(<App />)
+    await screen.findByText('Signed-in panel')
+    const notice = /Totals count stored rows/
+    if (shown) expect(await screen.findByText(notice)).toBeInTheDocument()
+    else expect(screen.queryByText(notice)).toBeNull()
+  })
+
 it('drops cached results, transient filters and timings on a logout signal from another tab', async () => {
   setSharedBrowser(true)
   render(<App />)

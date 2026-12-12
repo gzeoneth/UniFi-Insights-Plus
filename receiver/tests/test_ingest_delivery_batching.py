@@ -57,7 +57,8 @@ def test_delivery_defaults_do_not_extend_durable_admission(receiver):
     assert (receiver.delivery_batch_size, receiver.delivery_batch_timeout) == (1000, 2.0)
     snapshot = receiver.health_snapshot()
     assert snapshot['delivery'] == {'batch_size': 1000, 'effective_batch_size': 1000,
-                                    'flush_interval_seconds': 2.0}
+                                    'flush_interval_seconds': 2.0, 'adaptive_enabled': True,
+                                    'effective_interval_seconds': 2.0}
 
 
 @pytest.mark.parametrize('size, interval, expected', [
@@ -379,3 +380,25 @@ def test_small_configured_max_is_also_the_adaptive_floor(receiver, clock, config
         stage(receiver, (index + 1) * configured, configured)
         receiver._retry_spool(coalesce=True)
         assert receiver.effective_delivery_batch_size == configured
+
+
+def test_sustained_commit_latency_groups_only_durable_rows(receiver, clock):
+    def slow(rows):
+        result = successful(rows)
+        result.commit_ms = 300
+        return result
+    receiver.db.insert_logs_batch.side_effect = slow
+    for i in range(3):
+        stage(receiver, i, 1)
+        clock.advance(2)
+        assert receiver._retry_spool(coalesce=True)
+    assert receiver.health_snapshot()['delivery']['effective_interval_seconds'] == 3
+    expected = stage(receiver, 3, 1)
+    clock.advance(2)
+    assert not receiver._retry_spool(coalesce=True)
+    expected += stage(receiver, 4, 1)
+    assert committed_payloads(receiver) == expected
+    clock.advance(1)
+    assert receiver._retry_spool(coalesce=True)
+    assert receiver.db.insert_logs_batch.call_args.args[0] == expected
+    assert receiver.health_snapshot()['writes']['commit_count'] == 4

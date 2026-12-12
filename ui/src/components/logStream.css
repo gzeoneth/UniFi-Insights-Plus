@@ -260,6 +260,7 @@
 }
 .log-row small, .log-row .log-sub { font-size: 12px; line-height: 16px; color: var(--muted); }
 .log-row .log-action { text-transform: capitalize; font-weight: 600; }
+.log-group b { margin-right: 4px; font-weight: 600; color: var(--accent); }
 .log-risk-compact, .log-order { display: none; }
 .log-action[data-action=allow] { color: var(--log-good); }
 .log-action[data-action=block] { color: var(--log-bad); }
@@ -309,7 +310,7 @@
   .log-timings span:last-child:not(:only-child) { display: none; }
   .log-tools .log-tool > span { display: none; }
   .log-table th.log-time { width: 88px; padding-left: 24px; }
-  .log-table th.log-event { width: 77px; }
+  .log-table th.log-event { width: 91px; }
   .log-table th.log-network { width: 9%; }
   .log-table th.log-origin { width: 95px; }
   .log-table th.log-reputation { width: 85px; }
@@ -385,6 +386,7 @@
   .log-dialog header p { font-size: 11px; }
 }
 @media (max-width: 400px) {
+  .log-row .log-group span[aria-hidden] { display: none; }
   .log-toolbar:has(.log-live:disabled) .log-live { font-size: 11px; padding-inline: 5px; }
   .log-conditions > .log-tool > svg, .log-filters > .log-tool > svg { display: none; }
   .log-nav label span { display: none; }

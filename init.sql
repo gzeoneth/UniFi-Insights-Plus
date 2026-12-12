@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS logs (
     src_device_name TEXT,
     dst_device_name TEXT,
     raw_log     TEXT NOT NULL,
+    occurrence_count INTEGER,          -- NULL for an individual event
+    last_seen_at TIMESTAMPTZ,          -- last occurrence of a grouped permit
     created_at  TIMESTAMPTZ DEFAULT NOW()
 );
 

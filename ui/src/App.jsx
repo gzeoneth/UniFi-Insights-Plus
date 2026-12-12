@@ -26,11 +26,10 @@ const FlowView = React.lazy(() => import('./components/FlowView'))
 const QuickActions = React.lazy(() => import('./components/QuickActions'))
 const fetchStatusHealth = ({ summary }, options) => fetchHealth({ ...options, summary })
 const releaseNotes = [
-  'Open matching logs from dashboard cards and chart intervals.',
-  'Use Quick actions to look up an address or jump to a panel.',
-  'Pin up to four events and compare their fields side by side.',
-  'Review request and database timings in Operations → Performance.',
-  'Enable Shared browser in Security to forget filters on reload and sign-out.',
+  'Save space with lossless compression in the durable retry queue.',
+  'Adapt database delivery to slower writes while continuing to save incoming events.',
+  'Review commit times, estimated WAL and retry compression in Operations → Health.',
+  'When grouping is enabled for selected permits, open a grouped row to see its count and time range.',
 ].join('\n')
 
 function LoadingSplash() {
@@ -789,6 +788,10 @@ export default function App() {
         theme={theme} toggleTheme={toggleTheme} embedded={isEmbedded} settings={() => setShowSettings(true)}
         logout={authState === 'authenticated' ? signOut : null} />
       <ProfileNotice activeTab={activeTab} />
+      {!healthPoll.error && health?.ingestion?.status === 'fresh' && health.ingestion.writes?.rollup_enabled &&
+        ['logs', 'dashboard', 'flow-view'].includes(activeTab) && <p role="note" className="shrink-0 text-center text-xs py-1 px-3 bg-[var(--accent-soft)]">
+          Totals count stored rows. Each group counts once.
+        </p>}
       <main className="flex-1 min-h-0 overflow-hidden">
         <ProfileGate activeTab={activeTab}>
         {activeTab === 'logs' && <ViewBoundary><LogStream version={health?.version} latestRelease={latestRelease} maxFilterDays={maxFilterDays} drillFilters={logsDrill} drillSource={drillSource} focusSearch={focusSearch} onSearchFocused={clearFocusSearch} onDrillConsumed={clearLogsDrill} onDrillKept={clearDrillSource} interfaces={allInterfaces} onPauseChange={onLogsPauseChange} uiSettings={uiSettings} /></ViewBoundary>}

@@ -58,7 +58,10 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
 # Copy version file and application code
 COPY LICENSE /app/LICENSE
 COPY VERSION /app/VERSION
-COPY receiver/ /app/
+# Keep local test output and interpreter caches out of every runtime layer.
+COPY receiver/*.py /app/
+COPY receiver/routes/*.py /app/routes/
+COPY receiver/data/service-names-port-numbers.csv /app/data/
 COPY init.sql /app/init.sql
 COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY entrypoint.sh /app/entrypoint.sh

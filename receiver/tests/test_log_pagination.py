@@ -284,6 +284,7 @@ def test_table_projection_preserves_raw_search_counts_and_cursor_boundaries(pg_a
             ADD COLUMN abuse_hostnames text, ADD COLUMN threat_score integer,
             ADD COLUMN threat_categories text[], ADD COLUMN remote_ip inet, ADD COLUMN rdns text,
             ADD COLUMN ips_signature text, ADD COLUMN ips_severity smallint, ADD COLUMN ips_risk text,
+            ADD COLUMN occurrence_count integer, ADD COLUMN last_seen_at timestamptz,
             ADD COLUMN created_at timestamptz DEFAULT NOW()""")
         cur.execute("""INSERT INTO logs(timestamp,src_ip,dst_ip,raw_log,ips_signature_id,threat_categories)
             SELECT now() - interval '1 minute', '192.0.2.10', '2001:db8::3',

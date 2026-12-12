@@ -170,6 +170,9 @@ class InsertResult:
     dropped: int = 0
     retryable: list = field(default_factory=list)
     duplicates: int = 0
+    dropped_repeats: int = 0
+    commit_ms: float | None = None
+    wal_bytes: int | None = None
 
 
 # Column names matching the logs table
@@ -191,6 +194,7 @@ INSERT_COLUMNS = [
     'remote_ip',
     'raw_log', 'ingest_id', 'source', 'event_source', 'event_id', 'event_name',
     'ips_signature', 'ips_signature_id', 'ips_severity', 'ips_risk',
+    'occurrence_count', 'last_seen_at',
 ]
 
 INSERT_SQL = f"""
@@ -383,6 +387,7 @@ class Database:
         self.pool = None
         self.min_conn = min_conn
         self.max_conn = max_conn
+        self._wal_sample_countdown = 0
         self._index_maintenance_connection = None
         self._index_maintenance_stop = False
         self._service_index_connection = None
@@ -496,6 +501,8 @@ class Database:
                 dst_device_name TEXT,
                 remote_ip   INET,
                 raw_log     TEXT NOT NULL,
+                occurrence_count INTEGER,
+                last_seen_at TIMESTAMPTZ,
                 created_at  TIMESTAMPTZ DEFAULT NOW()
             )""",
             # Performance indexes from init.sql
@@ -857,6 +864,8 @@ END $$;""",
             "ALTER TABLE logs ADD COLUMN IF NOT EXISTS ips_signature_id TEXT",
             "ALTER TABLE logs ADD COLUMN IF NOT EXISTS ips_severity SMALLINT",
             "ALTER TABLE logs ADD COLUMN IF NOT EXISTS ips_risk TEXT",
+            """ALTER TABLE logs ADD COLUMN IF NOT EXISTS occurrence_count INTEGER,
+                                ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ""",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_logs_ingest_id ON logs (ingest_id) WHERE ingest_id IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_logs_ips_time ON logs (timestamp DESC) WHERE event_source = 'unifi_ips'",
         ])
@@ -983,6 +992,10 @@ END $$;""",
                             db_user, grant_hint
                         )
                         sys.exit(1)
+
+                    # Both columns are used even with grouping disabled. Fail on
+                    # missing ALTER privileges before starting any writers.
+                    vcur.execute("SELECT occurrence_count, last_seen_at FROM logs LIMIT 0")
 
             logger.info("Schema migrations applied and validated.")
         except SystemExit:
@@ -1282,6 +1295,33 @@ END $$;""",
         )
         return len(inserted)
 
+    def _wal_position(self, cur):
+        """Sample the cluster insert position without requiring extra privileges.
+
+        A restricted database may disallow the function. Keep that error out
+        of the data transaction and stop probing on this instance.
+        """
+        cur.execute('SAVEPOINT ingest_wal_sample')
+        try:
+            cur.execute("SELECT pg_catalog.pg_current_wal_insert_lsn() - '0/0'::pg_lsn")
+            return int(cur.fetchone()[0])
+        except psycopg2.ProgrammingError:
+            cur.execute('ROLLBACK TO SAVEPOINT ingest_wal_sample')
+            self._wal_sample_countdown = None
+            return None
+        finally:
+            cur.execute('RELEASE SAVEPOINT ingest_wal_sample')
+
+    @contextmanager
+    def _ingest_cursor(self, result):
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                yield cur
+            started = time.monotonic()
+        # Includes the return to the connection pool. A failed or ambiguous
+        # commit never publishes either measurement or an acknowledgement.
+        result.commit_ms = (time.monotonic() - started) * 1000
+
     def insert_logs_batch(self, logs: list[dict]) -> InsertResult:
         """Acknowledge committed rows, isolate malformed data, retain outages.
 
@@ -1292,11 +1332,22 @@ END $$;""",
         """
         if not logs:
             return InsertResult()
+        result = InsertResult()
         try:
-            with self.get_conn() as conn:
-                with conn.cursor() as cur:
-                    count = self._execute_log_insert(cur, logs)
-            return InsertResult(inserted=count, duplicates=len(logs) - count)
+            with self._ingest_cursor(result) as cur:
+                # Only one in 32 ordinary batches pays for two extra probes.
+                # The estimate includes concurrent writers and excludes COMMIT.
+                sample = getattr(self, '_wal_sample_countdown', None)
+                if sample is not None:
+                    self._wal_sample_countdown = (sample - 1) % 32
+                before = self._wal_position(cur) if sample == 0 else None
+                result.inserted = self._execute_log_insert(cur, logs)
+                result.duplicates = len(logs) - result.inserted
+                if before is not None and not result.duplicates:
+                    after = self._wal_position(cur)
+                    if after is not None and after >= before:
+                        result.wal_bytes = after - before
+            return result
         except (psycopg2.DataError, psycopg2.IntegrityError):
             logger.warning("Malformed batch; isolating invalid rows with savepoints")
         except Exception as exc:
@@ -1317,6 +1368,9 @@ END $$;""",
                 cur.execute('RELEASE SAVEPOINT isolate_log_rows')
                 if len(segment) == 1:
                     result.dropped += 1
+                    occurrences = segment[0].get('occurrence_count')
+                    if type(occurrences) is int and 2 <= occurrences <= 1000:
+                        result.dropped_repeats += occurrences - 1
                     return
                 middle = len(segment) // 2
                 insert_segment(cur, segment[:middle])
@@ -1327,9 +1381,8 @@ END $$;""",
                 result.duplicates += len(segment) - count
 
         try:
-            with self.get_conn() as conn:
-                with conn.cursor() as cur:
-                    insert_segment(cur, logs)
+            with self._ingest_cursor(result) as cur:
+                insert_segment(cur, logs)
             # Counters become acknowledgements only after the outer commit.
             logger.warning("Rejected %d invalid log rows from batch", result.dropped)
             return result

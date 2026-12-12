@@ -6,6 +6,8 @@ This fork publishes source code and synthetic test fixtures only. Keep deploymen
 
 ## Changes
 
+Version `3.7.2-gzeon.18` compresses the durable retry queue and adapts the PostgreSQL delivery window when commits stay slow. Operations shows commit times, payload savings and sampled WAL volume. Event grouping is optional and off by default. **Read the [upgrade and rollback guide](docs/ingest-writes.md) before switching images.** Older images cannot read compressed pending records. See [local validation](docs/fork-validation.md#ingestion-writes-372-gzeon18).
+
 Version `3.7.2-gzeon.17` adds [investigation shortcuts, event comparison and request timings](docs/performance.md#investigating-events-in-17). Results and timing samples stay in browser memory. [Shared browser mode](docs/browser-preferences.md#shared-computers) also keeps filters out of persistent storage. Review [reverse proxy setup](docs/https.md#proxy-setup-in-17) and [startup and shutdown](docs/performance.md#database-startup-and-shutdown-in-17) when upgrading. See [validation](docs/fork-validation.md#investigation-workflows-372-gzeon17).
 
 Version `3.7.2-gzeon.16` reduces PostgreSQL work for log pages, exact counts, aggregates and Flow View. With Dashboard analytics enabled, the application can reuse exact aggregates between refreshes. Review the [new interval tracking and opt-out](docs/dashboard-analytics.md#incremental-aggregates-in-16) and [measured costs](docs/fork-validation.md#database-performance-372-gzeon16) before upgrading.
@@ -52,7 +54,7 @@ Before merging, use a local build for staging or explicitly dispatch the workflo
 
 `compose.gzeon.yml` starts a separate instance with its own database and persistent ingestion/archive volumes. It defaults to loopback ports 8091 and 1514, so it does not replace or compete with the existing collector. A four-GiB container limit is a resource ceiling, not a throughput guarantee.
 
-1. After a merged-PR or manual image workflow succeeds, pull the versioned GHCR image used by `compose.gzeon.yml`. For local staging, build locally, copy its archive privately to the Docker host, and load it with `docker image load -i <archive>`. Set `INSIGHTS_IMAGE=unifi-insights-plus:3.7.2-gzeon.17` and `INSIGHTS_PULL_POLICY=never` in the private `.env` for that local image.
+1. After a merged-PR or manual image workflow succeeds, pull the versioned GHCR image used by `compose.gzeon.yml`. For local staging, build locally, copy its archive privately to the Docker host, and load it with `docker image load -i <archive>`. Set `INSIGHTS_IMAGE=unifi-insights-plus:3.7.2-gzeon.18` and `INSIGHTS_PULL_POLICY=never` in the private `.env` for that local image.
 2. Create a private `.env` from the upstream `.env.example`. Set a new database password for staging. When restoring production data, preserve the existing database password and encryption `SECRET_KEY`; changing the encryption key prevents saved credentials from decrypting.
 3. Take a PostgreSQL custom-format backup of the existing database using `pg_dump -Fc`. Keep its configuration, image version, secret file, and MaxMind mounts together in private storage. The app's JSON configuration export is not a database backup.
 4. Restore into the separate database volume, then start the custom image. Verify schema migration, counts, raw messages, credentials and CEF backfill there first. Never attach two running PostgreSQL processes to the same data directory.

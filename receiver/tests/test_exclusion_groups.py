@@ -100,11 +100,12 @@ def pg_scope(monkeypatch):
             event_source TEXT, ips_signature_id TEXT, raw_log TEXT,
             src_ip INET DEFAULT '192.0.2.10', dst_ip INET DEFAULT '198.51.100.10',
             protocol TEXT DEFAULT 'tcp', src_port INTEGER DEFAULT 40000,
-            dst_port INTEGER DEFAULT 443)''')
+            dst_port INTEGER DEFAULT 443, occurrence_count INTEGER, last_seen_at TIMESTAMPTZ)''')
         # Nullable enrichment fields and empty controller tables let the real
         # row and CSV queries run without live controller or enrichment data.
         for column in ('direction', 'service_name', 'interface_in', 'interface_out',
                        'mac_address', 'dns_query', 'dns_type', 'dns_answer', 'geo_country',
+                       'dhcp_event', 'wifi_event', 'abuse_hostnames',
                        'geo_city', 'asn_name', 'threat_categories', 'rdns', 'abuse_usage_type',
                        'abuse_last_reported', 'remote_ip', 'source', 'event_id', 'event_name',
                        'ips_signature', 'ips_risk', 'src_device_name', 'dst_device_name'):
@@ -173,6 +174,25 @@ def test_exact_scope_nulls_security_and_or_groups(pg_scope):
     # Ordinary explicit field filters are still under the user's control.
     rules, params = compile_filters([condition('event_source', 'unifi_ips', 'exclude')])
     assert 6 not in visible_ids(connection, [], ' AND '.join(rules), params)
+
+
+def test_grouped_permit_metadata_in_table_full_and_csv(pg_scope):
+    import csv
+    import io
+    conn, client = pg_scope
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO logs(id,timestamp,rule_name,rule_action,raw_log,occurrence_count,last_seen_at)
+            VALUES (11,now(),'EXAMPLE-A-10','allow','first event',3,now() + interval '1 millisecond')""")
+    conn.commit()
+    params = {'rule_name': 'EXAMPLE-A-10'}
+    full, = client.get('/api/logs', params=params).json()['data']
+    table, = client.get('/api/logs', params={**params, 'projection': 'table'}).json()['data']
+    assert table['occurrence_count'] == full['occurrence_count'] == 3
+    assert table['last_seen_at'] == full['last_seen_at']
+    assert 'raw_log' not in table and full['raw_log'] == 'first event'
+    response = client.get('/api/export', params=params)
+    record, = csv.DictReader(io.StringIO(response.content.decode('utf-8')))
+    assert record['occurrence_count'] == '3' and record['last_seen_at']
 
 
 def test_csv_spans_multiple_cursor_fetches_preserving_rows_and_limit(pg_scope):

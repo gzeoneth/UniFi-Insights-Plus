@@ -437,3 +437,18 @@ def test_insert_forces_durable_commit_without_changing_pooled_session_default(up
                 cur.execute('DROP TRIGGER synthetic_require_durable_commit ON logs')
                 cur.execute('DROP FUNCTION synthetic_require_durable_commit()')
                 cur.execute("SELECT set_config('synchronous_commit', %s, false)", [original_default])
+
+
+def test_upgraded_cluster_keeps_individual_logs_and_replays_group_once(upgrade_clone):
+    db = upgrade_clone.db
+    row = _row('first synthetic permit', rule_action='allow', rule_name='EXAMPLE-A-10',
+               occurrence_count=3, last_seen_at=datetime(2026, 10, 28, 0, 0, 0, 800, tzinfo=timezone.utc))
+    assert db.insert_logs_batch([row]).inserted == 1
+    assert db.insert_logs_batch([row]).duplicates == 1
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute('SELECT occurrence_count, last_seen_at FROM logs ORDER BY id LIMIT 5')
+            assert cur.fetchall() == [(None, None)] * 5
+            cur.execute('SELECT raw_log, occurrence_count, last_seen_at FROM logs WHERE ingest_id=%s',
+                        (row['ingest_id'],))
+            assert cur.fetchall() == [(row['raw_log'], 3, row['last_seen_at'])]

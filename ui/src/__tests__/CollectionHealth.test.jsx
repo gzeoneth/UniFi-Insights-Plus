@@ -87,6 +87,58 @@ describe('Dashboard acceleration readiness', () => {
 })
 
 describe('CollectionHealth', () => {
+  it('shows current write measurements from the existing receiver poll while PostgreSQL is unavailable', async () => {
+    apiFetch.mockImplementation(url => url.endsWith('/ingest') ? Promise.resolve({
+      ...ingestion,
+      writes: { commit_count: 42, commit_mean_ms: 12.5, commit_last_ms: 4, commit_max_ms: 60,
+        wal_bytes_per_row: 2560, wal_rows: 100, rollup_enabled: true, grouped_events: 11 },
+      delivery: { adaptive_enabled: true, flush_interval_seconds: 2, effective_interval_seconds: 3, effective_batch_size: 100 },
+      spool: { ...ingestion.spool, oldest_age_seconds: 0.62, compression_enabled: true,
+        original_bytes: 4096, encoded_bytes: 1024, compressed_rows: 40 },
+    }) : Promise.reject(new Error('offline')))
+    render(<CollectionHealth />)
+    const panel = await screen.findByRole('region', { name: 'Write diagnostics' })
+    expect(panel).toHaveTextContent('42 commits · 40 compressed rows')
+    expect(panel).toHaveTextContent('12.5 ms')
+    expect(panel).toHaveTextContent('Last 4.0 ms · Peak 60.0 ms')
+    expect(panel).toHaveTextContent('2.5 KiB')
+    expect(panel).toHaveTextContent('100 rows sampled')
+    expect(panel).toHaveTextContent('include concurrent writes')
+    expect(panel).toHaveTextContent('75.0%')
+    expect(panel).toHaveTextContent('4.0 KiB → 1.0 KiB')
+    expect(within(panel).getByText('3 s')).toBeTruthy()
+    expect(panel).toHaveTextContent('Adaptive · 2 s base · 100 rows max')
+    expect(panel).toHaveTextContent('11 repeats grouped')
+    expect(panel).toHaveTextContent('one stored row')
+    expect(screen.getByText(/oldest row under 1s ago/)).toBeTruthy()
+    expect(apiFetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('distinguishes disabled compression, missing WAL samples and a measured zero', async () => {
+    apiFetch.mockImplementation(url => Promise.resolve(url.endsWith('/ingest') ? {
+      ...ingestion, writes: { commit_count: 2, commit_mean_ms: 0, wal_rows: 0, wal_bytes_per_row: 0, rollup_enabled: false },
+      spool: { ...ingestion.spool, compression_enabled: false }, delivery: { adaptive_enabled: false, flush_interval_seconds: 2 },
+    } : {}))
+    render(<CollectionHealth />)
+    const panel = await screen.findByLabelText('Write diagnostics')
+    expect(panel).toHaveTextContent('0.0 ms')
+    expect(panel).toHaveTextContent('No sample available')
+    expect(panel).toHaveTextContent('Stored uncompressed')
+    expect(panel).toHaveTextContent('Fixed')
+    expect(panel).not.toHaveTextContent(/0 B|grouped|NaN|Infinity/)
+  })
+
+  it.each([
+    ['stale', { commit_count: 100, rollup_enabled: true }],
+    ['fresh', { commit_count: null, rollup_enabled: null }],
+    ['fresh', undefined],
+  ])('omits stale or unavailable write metrics for %s snapshots with %o', async (status, writes) => {
+    apiFetch.mockImplementation(url => Promise.resolve(url.endsWith('/ingest') ? { ...ingestion, status, writes } : {}))
+    render(<CollectionHealth />)
+    await screen.findByText('Packets received')
+    expect(screen.queryByLabelText('Write diagnostics')).toBeNull()
+  })
+
   it('shows cumulative collection loss alongside a ready receiver and separates retries from delivery attempts', async () => {
     apiFetch.mockImplementation(url => Promise.resolve(url.endsWith('/ingest')
       ? { ...ingestion, stats: { ...ingestion.stats, delivery_attempts: 25, retry_attempts: 3 }, enrichment: { dropped: 9 } }

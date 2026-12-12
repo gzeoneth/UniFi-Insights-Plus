@@ -1,4 +1,4 @@
-import { Activity, ArrowRight, Database, RefreshCw, SlidersHorizontal } from 'lucide-react'
+import { Activity, ArrowRight, Database, HardDrive, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import useSerializedPoll from '../hooks/useSerializedPoll'
 import { apiFetch } from '../api'
 import { collectionStatus } from '../lib/collectionStatus'
@@ -23,7 +23,13 @@ const number = value => typeof value === 'number' ? value.toLocaleString() : '�
 const age = seconds => seconds == null ? 'Not observed' : seconds < 60
   ? `${Math.floor(seconds)}s ago` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ago`
     : `${Math.floor(seconds / 3600)}h ago`
-const bytes = value => typeof value === 'number' ? `${(value / 1048576).toFixed(1)} MiB` : '—'
+function bytes(value) {
+  if (!Number.isFinite(value) || value < 0) return '—'
+  if (value < 1024) return Math.round(value) + ' B'
+  const unit = Math.min(4, Math.floor(Math.log2(value) / 10))
+  return (value / 1024 ** unit).toFixed(1) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]
+}
+const queueAge = seconds => seconds > 0 && seconds < 1 ? 'under 1s ago' : age(seconds)
 const milliseconds = value => typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(1)} ms` : 'Unknown'
 const STAGES = [
   ['parse', 'Parse packet'], ['enrich', 'Enrichment lookup'], ['spool_stage', 'Save retry batch'],
@@ -44,6 +50,41 @@ function Metric({ label, value, detail, state, level }) {
     </dd>}
     {detail && <dd className="ops-note">{detail}</dd>}
   </div>
+}
+
+function WriteDiagnostics({ writes, spool, delivery }) {
+  const { original_bytes: original, encoded_bytes: encoded } = spool
+  const hasPayload = original > 0 && Number.isFinite(encoded) && encoded >= 0 && encoded <= original
+  const savings = hasPayload ? (100 * (original - encoded) / original).toFixed(1) + '%' : '—'
+  const hold = delivery.effective_interval_seconds ?? delivery.flush_interval_seconds
+  const mode = delivery.adaptive_enabled === true ? 'Adaptive' : delivery.adaptive_enabled === false ? 'Fixed' : null
+  const extended = delivery.flush_interval_seconds > 0 && hold > delivery.flush_interval_seconds
+  const limit = delivery.effective_batch_size ?? delivery.batch_size
+  const hasCommits = writes.commit_count > 0
+  return <section className="ops-panel ops-writes" aria-label="Write diagnostics">
+    <div className="ops-split">
+      <h3><HardDrive size={16} aria-hidden="true" />Write diagnostics</h3>
+      <p className="ops-note">This session · {number(writes.commit_count)} commits · {number(spool.compressed_rows)} compressed rows</p>
+    </div>
+    <dl className="ops-strip ops-diagnostics">
+      <Metric label="Mean commit time" value={hasCommits ? milliseconds(writes.commit_mean_ms) : '—'}
+        detail={hasCommits ? `Last ${milliseconds(writes.commit_last_ms)} · Peak ${milliseconds(writes.commit_max_ms)}`
+          : writes.commit_count === 0 ? 'Waiting for a commit' : 'Timing unavailable'} />
+      <Metric label="Est. WAL per row" value={writes.wal_rows > 0 ? bytes(writes.wal_bytes_per_row) : '—'}
+        detail={writes.wal_rows > 0 ? `${number(writes.wal_rows)} rows sampled` : 'No sample available'} />
+      <Metric label="Retry payload saved" value={spool.compression_enabled === false ? 'Off' : savings}
+        detail={spool.compression_enabled === false ? 'Stored uncompressed' : hasPayload ? `${bytes(original)} → ${bytes(encoded)}`
+          : spool.compression_enabled ? 'Waiting for staged rows' : 'Compression unavailable'} />
+      <Metric label="Delivery window" value={Number.isFinite(hold) ? number(hold) + ' s' : '—'}
+        detail={[mode, extended && `${number(delivery.flush_interval_seconds)} s base`, limit > 0 && `${number(limit)} rows max`].filter(Boolean).join(' · ')} />
+    </dl>
+    <p className="ops-note">Commit time includes connection return. Write-ahead log (WAL) samples end before commit and can include concurrent writes.
+      Queue compression measures payload savings. Disk writes can differ.</p>
+    {writes.rollup_enabled === true && <p className="ops-insight">
+      <strong>{number(writes.grouped_events)} {writes.grouped_events === 1 ? 'repeat' : 'repeats'} grouped this session.</strong>{' '}
+      Each group counts as one stored row in summaries.
+    </p>}
+  </section>
 }
 
 const fetchDatabaseHealth = (_params, options) => apiFetch('/api/health', options)
@@ -82,6 +123,7 @@ function ReceiverHealth({ databasePoll, onPerformance }) {
   const parseLoss = stats.failed > 0 || stats.parse_exceptions > 0
   const timings = fresh ? ingestion?.timings || {} : {}
   const batch = fresh ? ingestion?.batch || {} : {}
+  const writes = fresh ? ingestion?.writes : null
   const analytics = health?.dashboard_analytics
   const analyticsCoverage = analytics?.coverage_from ? new Date(analytics.coverage_from) : null
   const hasAnalyticsCoverage = analyticsCoverage && Number.isFinite(analyticsCoverage.getTime())
@@ -149,10 +191,10 @@ function ReceiverHealth({ databasePoll, onPerformance }) {
             <dl className="ops-levels">
               <Metric label="Waiting in memory" value={`${number(queue.depth)} / ${number(queue.capacity)}`}
                 level={{ used: queue.depth, max: queue.capacity }}
-                detail={queue.depth > 0 ? `Oldest packet ${age(queue.oldest_age_seconds)}` : queue.depth === 0 ? 'No packets waiting' : 'Queue depth unavailable'} />
-              <Metric label="Saved for retry" value={number(spool.rows)} state={spool.failed ? 'error' : undefined}
+                detail={queue.depth > 0 ? `Oldest packet ${queueAge(queue.oldest_age_seconds)}` : queue.depth === 0 ? 'No packets waiting' : 'Queue depth unavailable'} />
+              <Metric label="Saved for retry" value={spool.max_rows > 0 ? `${number(spool.rows)} / ${number(spool.max_rows)}` : number(spool.rows)} state={spool.failed ? 'error' : undefined}
                 level={{ used: spool.bytes, max: spool.max_bytes }}
-                detail={`${bytes(spool.bytes)} / ${bytes(spool.max_bytes)}${spool.failed ? ' · storage error' : ''}${spool.rows > 0 ? ` · oldest row ${age(spool.oldest_age_seconds)}` : ''}`} />
+                detail={`${bytes(spool.bytes)} / ${bytes(spool.max_bytes)}${spool.compression_enabled ? ' before compression' : ''}${spool.failed ? ' · storage error' : ''}${spool.rows > 0 ? ` · oldest row ${queueAge(spool.oldest_age_seconds)}` : ''}`} />
             </dl>
             <dl className="ops-workers">
               {Object.entries({ producer: 'Packet processing worker', delivery: 'Database delivery worker' }).map(([key, label]) => {
@@ -180,6 +222,9 @@ function ReceiverHealth({ databasePoll, onPerformance }) {
               UDP packets lost before reaching this process are not counted.</p>
           </div>
         </div>
+
+        {writes && Object.values(writes).some(value => value != null) &&
+          <WriteDiagnostics writes={writes} spool={spool} delivery={ingestion.delivery || {}} />}
 
         <div className="ops-panel ops-split">
           <div>

@@ -100,8 +100,22 @@ def _performance_snapshot(raw, snapshot, now):
                                        'oldest_age_seconds')}
     snapshot['delivery'] = {field: _number(_mapping(raw.get('delivery')).get(field))
                             for field in ('batch_size', 'effective_batch_size', 'flush_interval_seconds')}
-    snapshot['spool']['oldest_age_seconds'] = _number(
-        _mapping(raw.get('spool')).get('oldest_age_seconds'))
+    delivery = _mapping(raw.get('delivery'))
+    spool = _mapping(raw.get('spool'))
+    writes = _mapping(raw.get('writes'))
+    if 'adaptive_enabled' in delivery:
+        value = delivery['adaptive_enabled']
+        snapshot['delivery']['adaptive_enabled'] = value if type(value) is bool else None
+    if 'effective_interval_seconds' in delivery:
+        snapshot['delivery']['effective_interval_seconds'] = _number(delivery['effective_interval_seconds'])
+    for field in ('oldest_age_seconds', 'original_bytes', 'encoded_bytes', 'compressed_rows'):
+        snapshot['spool'][field] = _number(spool.get(field))
+    snapshot['writes'] = {field: _number(writes.get(field)) for field in (
+        'commit_count', 'commit_mean_ms', 'commit_last_ms', 'commit_max_ms',
+        'wal_bytes_per_row', 'wal_rows', 'grouped_events')}
+    for group, data, flag in (('spool', spool, 'compression_enabled'),
+                              ('writes', writes, 'rollup_enabled')):
+        snapshot[group][flag] = data.get(flag) if type(data.get(flag)) is bool else None
     storage = _mapping(_mapping(raw.get('spool')).get('storage'))
     snapshot['spool']['storage'] = {
         field: _number(storage.get(field)) for field in (
@@ -322,9 +336,12 @@ def health(summary: bool = False):
         ingestion = read_ingest_health()
         providers = ingestion['providers']
         if summary:
+            rollup = _mapping(ingestion.get('writes')).get('rollup_enabled')
             ingestion = {key: ingestion[key] for key in (
                 'status', 'state', 'updated_at', 'age_seconds', 'reason', 'collection', 'stats'
             ) if key in ingestion}
+            if type(rollup) is bool:
+                ingestion['writes'] = {'rollup_enabled': rollup}
         return {
             **detail,
             'ingestion': ingestion,

@@ -45,6 +45,7 @@ _TABLE_COLUMNS = (
     'dhcp_event', 'wifi_event', 'geo_country', 'asn_name', 'abuse_hostnames',
     'threat_score', 'threat_categories', 'remote_ip', 'rdns', 'event_source',
     'ips_signature_id', 'ips_signature', 'ips_severity', 'ips_risk',
+    'occurrence_count', 'last_seen_at',
 )
 _TABLE_SELECT = ', '.join('page.' + col for col in _TABLE_COLUMNS)
 
@@ -281,6 +282,8 @@ def get_logs(
             cfg = load_identity_config(enricher_db)
             for row in logs:
                 row['timestamp'] = row['timestamp'].isoformat()
+                if row.get('last_seen_at'):
+                    row['last_seen_at'] = row['last_seen_at'].isoformat()
                 annotate_record(cfg, row)
     else:
         logs = [_serialize_log(row) for row in logs]
@@ -296,7 +299,7 @@ def get_logs(
         'timings': {'query_ms': round(query_ms, 3),
                     'count_ms': round(count_ms, 3) if count_ms is not None else None},
     }
-    # Table columns are JSON-native once timestamp has been converted. Encode
+    # Table columns are JSON-native once timestamps are converted. Encode
     # them here in the worker instead of traversing every cell on the event loop.
     return JSONResponse(result) if table else result
 
@@ -531,7 +534,7 @@ _LOG_DETAIL_SQL = """
 def _serialize_log(row):
     """Convert a raw log DB row to API-friendly dict."""
     log = dict(row)
-    for key in ('timestamp', 'created_at', 'abuse_last_reported'):
+    for key in ('timestamp', 'last_seen_at', 'created_at', 'abuse_last_reported'):
         if log.get(key):
             log[key] = log[key].isoformat()
     for key in ('src_ip', 'dst_ip', 'remote_ip', 'mac_address'):
@@ -776,6 +779,7 @@ def export_csv_endpoint(
         'abuse_is_tor', 'remote_ip',
         'source', 'event_source', 'event_id', 'event_name',
         'ips_signature', 'ips_signature_id', 'ips_severity', 'ips_risk',
+        'occurrence_count', 'last_seen_at',
     ]
 
     if get_config(enricher_db, 'ui_csv_export_unifi_raw_log', 'off') == 'on':

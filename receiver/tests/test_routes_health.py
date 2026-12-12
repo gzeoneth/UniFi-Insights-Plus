@@ -175,6 +175,7 @@ def test_summary_stays_current_with_one_query_per_poll(client, monkeypatch):
     def read_snapshot():
         deps.put_conn.assert_called_with(conn)
         return dict(status='fresh', state='ready', stats={'received': 3}, timings={},
+                    writes={'rollup_enabled': True, 'commit_count': 1},
                     providers={'geoip': {'status': 'ready'}}, collection={'state': 'ok'})
 
     monkeypatch.setattr(health, 'read_ingest_health', read_snapshot)
@@ -186,6 +187,7 @@ def test_summary_stays_current_with_one_query_per_poll(client, monkeypatch):
     assert second['total_logs'] == 30 and second['total_logs_is_estimate']
     assert second['providers']['geoip']['status'] == 'ready'
     assert second['ingestion']['stats'] == {'received': 3}
+    assert second['ingestion']['writes'] == {'rollup_enabled': True}
     assert 'timings' not in second['ingestion']
     assert 'storage' not in second and 'dashboard_analytics' not in second
     assert cursor.execute.call_count == deps.put_conn.call_count == 2

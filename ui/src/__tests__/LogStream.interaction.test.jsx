@@ -33,6 +33,25 @@ afterEach(() => {
 })
 
 describe('Log Stream query controls', () => {
+  it('identifies grouped permits and shows one representative message with both timestamps', async () => {
+    const record = { ...row(1), log_type: 'firewall', rule_action: 'allow', dns_query: null,
+      occurrence_count: 12, last_seen_at: '2026-02-01T00:00:00.739Z' }
+    fetchLogs.mockResolvedValueOnce({ data: [record, row(2)], has_more: false })
+    fetchLog.mockResolvedValueOnce({ ...record, raw_log: 'Example firewall permit' })
+    render(<LogStream />)
+    const button = await screen.findByRole('button', { name: 'View event 1, 12 grouped events' })
+    expect(button.closest('tr')).toHaveTextContent('×12')
+    expect(screen.getByRole('button', { name: 'View event 2' }).closest('tr')).not.toHaveTextContent('grouped')
+    expect(fetchLog).not.toHaveBeenCalled()
+    fireEvent.click(button)
+    const panel = await screen.findByRole('region', { name: 'Grouped events' })
+    expect(panel).toHaveTextContent('12 events grouped into one row')
+    expect([...panel.querySelectorAll('time')].map(t => t.dateTime)).toEqual([record.timestamp, record.last_seen_at])
+    expect(panel).toHaveTextContent('.739')
+    expect(screen.getByText('Representative raw log')).toBeTruthy()
+    expect(screen.getByText('Example firewall permit')).toBeTruthy()
+  })
+
   it('keeps open-ended metric drills live and precise when inspecting the calendar', async () => {
     const cutoff = '2026-01-10T11:30:25.123456Z'
     render(<LogStream drillSource="dashboard" drillFilters={{ time_from: cutoff, log_type: null }} />)

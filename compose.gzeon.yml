@@ -1,7 +1,7 @@
 name: unifi-insights-gzeon
 services:
   insights:
-    image: ${INSIGHTS_IMAGE:-ghcr.io/gzeoneth/unifi-insights-plus:3.7.2-gzeon.17}
+    image: ${INSIGHTS_IMAGE:-ghcr.io/gzeoneth/unifi-insights-plus:3.7.2-gzeon.18}
     pull_policy: ${INSIGHTS_PULL_POLICY:-missing}
     restart: unless-stopped
     # Allow the workers to drain and PostgreSQL to checkpoint before a forced exit.
@@ -19,6 +19,9 @@ services:
       INGEST_FLUSH_INTERVAL_SECONDS: '${INGEST_FLUSH_INTERVAL_SECONDS:-1.0}'
       INGEST_DELIVERY_BATCH_SIZE: '${INGEST_DELIVERY_BATCH_SIZE:-1000}'
       INGEST_DELIVERY_FLUSH_INTERVAL_SECONDS: '${INGEST_DELIVERY_FLUSH_INTERVAL_SECONDS:-2.0}'
+      INGEST_SPOOL_COMPRESSION: '${INGEST_SPOOL_COMPRESSION:-true}'
+      INGEST_ADAPTIVE_DELIVERY: '${INGEST_ADAPTIVE_DELIVERY:-true}'
+      INGEST_ROLLUP_RULES: '${INGEST_ROLLUP_RULES:-[]}'
       DASHBOARD_ANALYTICS_ENABLED: '${DASHBOARD_ANALYTICS_ENABLED:-false}'
       DASHBOARD_ANALYTICS_BACKFILL_ENABLED: '${DASHBOARD_ANALYTICS_BACKFILL_ENABLED:-true}'
       DASHBOARD_WINDOWS_ENABLED: '${DASHBOARD_WINDOWS_ENABLED:-true}'

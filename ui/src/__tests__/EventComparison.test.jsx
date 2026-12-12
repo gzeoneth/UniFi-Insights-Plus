@@ -72,6 +72,20 @@ it('pins without fetching details and compares a single batch in pin order, with
   expect(screen.queryByRole('region', { name: 'Pinned events' })).toBeNull()
 })
 
+it('preserves grouped occurrence counts and original end timestamps in comparison', async () => {
+  const end = '2026-02-01T12:00:01.124578+00:00'
+  const permit = id => ({ ...row(id), log_type: 'firewall', rule_action: 'allow', dns_query: null })
+  fetchLogsBatch.mockResolvedValueOnce([{ ...permit(1), occurrence_count: 4, last_seen_at: end }, permit(2)])
+  render(<LogStream />)
+  await screen.findByText('host-1.example.test')
+  pin(1)
+  pin(2)
+  const dialog = await open()
+  const table = within(await dialog.findByRole('table', { name: 'Compared event fields' }))
+  expect(table.getByText('Occurrences').closest('tr')).toHaveTextContent('4')
+  expect(table.getByText('Last seen').closest('tr')).toHaveTextContent(end)
+})
+
 it('retains references across pages and compares correctly after a row disappeared or an ID was reused', async () => {
   fetchLogs.mockResolvedValueOnce({ data: [row(1)], page_cursor: 'first', next_cursor: 'next', has_more: true })
     .mockResolvedValueOnce({ data: [row(2), row(3)], page_cursor: 'next' })

@@ -1167,7 +1167,7 @@ class Enricher:
             result['unifi'] = {'status': 'ready'}
         return result
 
-    def enrich(self, parsed: dict, defer_network: bool = False) -> dict:
+    def enrich(self, parsed: dict, defer_network: bool = False, *, verify_permit: bool = False) -> dict:
         """Enrich a parsed log entry with GeoIP, ASN, threat, and rDNS data.
 
         Strategy:
@@ -1236,12 +1236,17 @@ class Enricher:
                         interface_out=parsed.get('interface_out', ''),
                         vpn_networks=self._vpn_networks,
                         cached_only=defer_network,
+                        verify_permit=verify_permit,
                     )
                     if defer_network and not self._is_recently_touched('policy'):
                         self._defer_network(None, False, False, policy=True)
                         self._mark_touched('policy')
                     if action:
                         parsed['rule_action'] = action
+                        # An editable description can also yield "allow". Only a
+                        # controller match may authorize grouping a zone rule.
+                        if parsed_rule.get('unique_permit'):
+                            parsed['_policy_permit'] = True
             except Exception:
                 logger.debug("Policy-based action resolution failed for %s",
                              parsed.get('rule_name'), exc_info=True)

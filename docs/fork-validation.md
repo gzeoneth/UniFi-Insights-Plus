@@ -2,6 +2,28 @@
 
 The changes were tested against the upstream v3.7.2 base using synthetic events and disposable local databases. No live collector, gateway or production database was modified for these checks.
 
+## Ingestion writes, 3.7.2-gzeon.18
+
+The [write settings and rollback guide](ingest-writes.md) explains scope and recovery. The following local measurements use synthetic inputs.
+
+### Retry queue
+
+The production retry queue staged 10,200 synthetic firewall events per run with SQLite 3.49.1. Each admission held 17 events. Every 34 rows were read back, compared with the source and acknowledged with deferred cleanup. Four runs alternated compression off, on, on and off. All rows matched, all four queues drained and each run used 601 FULL synchronous commits.
+
+| Metric | Compression off | Compression on |
+| --- | ---: | ---: |
+| Serialized payload bytes | 7,666,809 | 2,386,297 |
+| SQLite WAL bytes | 21,024,520 | 13,616,728 |
+| Process CPU seconds | 0.195–0.205 | 0.300–0.301 |
+
+The queue saved 68.9% of serialized payload bytes and 35.2% of SQLite journal bytes on this fixture. Journal bytes sum WAL lengths at truncating checkpoints and at the end of the run. Results exclude database page writes, PostgreSQL, filesystem overhead and concurrent workloads. Compression costs CPU. The event mix and storage determine actual savings.
+
+### Release checks
+
+- 1,910 backend tests passed including PostgreSQL 16, schema upgrades, restore, ingestion and replay. The separate embedded profile test passed in the AMD64 image. Checks include mixed queues, a process exit before acknowledgement, damaged payloads, bounded decoding, offline rollback, denied WAL diagnostics and adaptive hold limits.
+- 466 UI tests passed. The production build passed its initial asset budget. Browser checks covered light and dark themes at widths of 320, 390, 768, 1,024 and 1,440 pixels with synthetic responses.
+- The isolated AMD64 image passed certificate-verified HTTPS, authentication, synthetic UDP delivery, filtered pages, raw details, CSV, dashboard and flow checks. An explicit test allowlist grouped repeated permits while keeping two blocks separate. Counts matched all twelve input events, including after a clean stop and restart.
+
 ## Investigation workflows, 3.7.2-gzeon.17
 
 ### Database and browser

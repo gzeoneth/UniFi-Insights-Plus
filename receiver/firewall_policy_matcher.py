@@ -32,6 +32,15 @@ _ZONE_CHAIN_MAP = {
 _LEGACY_RE = re.compile(r'^(.+?)-(A|B|D|R)-(\d+)(?:-[A-Z])?$')
 _ZONE_INDEX_RE = re.compile(r'^([A-Z][A-Z0-9]*_[A-Z][A-Z0-9]*)-(\d+)$')
 _DESC_ACTION_RE = re.compile(r'\b(block|drop|reject|allow)\b', re.IGNORECASE)
+# Contradictory hints never authorize grouping. Include names containing
+# multiple actions, where the normal first-action hint could read "allow".
+_NON_PERMIT_RE = re.compile(
+    r'(?<![a-z])(?:block(?:ed|s|ing)?|drop(?:ped|s|ping)?|reject(?:ed|s|ing)?|deny|denied|'
+    r'redirect(?:ed|s|ing)?)(?![a-z])', re.IGNORECASE)
+
+
+def has_non_permit_hint(value):
+    return bool(value and _NON_PERMIT_RE.search(value))
 
 _ACTION_CODE_MAP = {'A': 'allow', 'B': 'block', 'D': 'block', 'R': 'block'}
 _ACTION_CODE_TO_POLICY = {'A': 'ALLOW', 'B': 'BLOCK', 'D': 'BLOCK'}
@@ -215,7 +224,7 @@ def _resolve_zone_pair(zone_data, interface_in, interface_out):
 # ── Action resolution ─────────────────────────────────────────────────────────
 
 def resolve_rule_action(parsed_rule, unifi_api, interface_in, interface_out,
-                        vpn_networks=None, cached_only=False):
+                        vpn_networks=None, cached_only=False, verify_permit=False):
     """Resolve rule_action from policy metadata for zone_index format rules.
 
     Resolution order:
@@ -240,15 +249,25 @@ def resolve_rule_action(parsed_rule, unifi_api, interface_in, interface_out,
             src_zone_id, dst_zone_id = _resolve_zone_pair(zone_data, interface_in, interface_out)
             if src_zone_id and dst_zone_id:
                 rule_index = parsed_rule['index']
-                for p in snapshot['policies']:
-                    if (p.get('source', {}).get('zoneId') == src_zone_id
-                            and p.get('destination', {}).get('zoneId') == dst_zone_id
-                            and p.get('index') == rule_index):
-                        action = p.get('action', {}).get('type', '').lower()
-                        if action in ('allow', 'block'):
-                            parsed_rule['resolved_action'] = action
-                            parsed_rule['action_source'] = 'policy_lookup'
-                            return action
+                matches = (p for p in snapshot['policies']
+                           if p.get('source', {}).get('zoneId') == src_zone_id
+                           and p.get('destination', {}).get('zoneId') == dst_zone_id
+                           and p.get('index') == rule_index)
+                for position, p in enumerate(matches):
+                    action = p.get('action', {}).get('type', '').lower()
+                    if action in ('allow', 'block'):
+                        parsed_rule['resolved_action'] = action
+                        parsed_rule['action_source'] = 'policy_lookup'
+                        # Preserve normal first-match labeling. Grouping requires
+                        # a single enabled, logged permit, even if duplicates agree.
+                        if verify_permit and action == 'allow':
+                            parsed_rule['unique_permit'] = (
+                                position == 0 and p.get('enabled') is True
+                                and p.get('loggingEnabled') is True
+                                and parsed_rule.get('desc_hint') != 'block'
+                                and not has_non_permit_hint(p.get('name'))
+                                and next(matches, None) is None)
+                        return action
         except Exception:
             logger.debug("Snapshot fetch failed for rule action resolution", exc_info=True)
 
