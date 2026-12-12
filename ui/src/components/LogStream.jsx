@@ -1,5 +1,6 @@
-import { ArrowUp, Columns3, Download, RefreshCw, Sigma, X } from 'lucide-react'
-import LogEventDialog from './LogEventDialog'
+import { ArrowLeft, ArrowUp, Columns3, Download, RefreshCw, Sigma } from 'lucide-react'
+import LogEventDialog, { ComparisonDialog } from './LogEventDialog'
+import { MAX_PINS, PinTray, sameEvent } from './EventPins'
 import './logStream.css'
 import { useExclusionProfile, ExclusionCounts } from './ExclusionProfiles'
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
@@ -13,6 +14,8 @@ import { LOG_PRESETS, buildLogPresetFilters } from '../lib/logPresets'
 import useSerializedPoll from '../hooks/useSerializedPoll'
 import { LOG_PAGE_SIZE_KEY, logPageSize } from '../lib/pageSizes'
 import { flowDrillScope } from '../lib/flowDrillScope'
+
+const DRILL_TABS = { 'flow-view': 'Flow View', dashboard: 'Dashboard', 'threat-map': 'Threat Map', operations: 'Operations' }
 
 const DEFAULT_FILTERS = {
   time_range: '24h',
@@ -109,26 +112,35 @@ function restoreFilters() {
   return restored
 }
 
-export default function LogStream({ version, latestRelease, maxFilterDays, drillFilters, onDrillConsumed, interfaces: prefetchedInterfaces, onPauseChange, uiSettings }) {
+function fromDrill(drill, previous) {
+  return {
+    ...DEFAULT_FILTERS,
+    ...flowDrillScope(drill),
+    time_range: (drill.time_from || drill.time_to) ? null : (drill.time_range || previous.time_range || readTimeRange()),
+    time_from: drill.time_from || null,
+    time_to: drill.time_to || null,
+    per_page: previous.per_page,
+    sort: previous.sort,
+    order: previous.order,
+  }
+}
+
+export default function LogStream({ version, latestRelease, maxFilterDays, drillFilters, drillSource, onDrillConsumed, onDrillKept,
+  focusSearch, onSearchFocused, interfaces: prefetchedInterfaces, onPauseChange, uiSettings }) {
   const { excludeGroups, openDraft, setShowAll } = useExclusionProfile()
-  const [filters, setFilters] = useState(() => {
-    const restored = restoreFilters()
-    if (drillFilters) {
-      return {
-        ...DEFAULT_FILTERS,
-        ...flowDrillScope(drillFilters),
-        time_range: (drillFilters.time_from || drillFilters.time_to) ? null : (drillFilters.time_range || restored.time_range || readTimeRange()),
-        time_from: drillFilters.time_from || null,
-        time_to: drillFilters.time_to || null,
-        page: 1,
-        per_page: restored.per_page,
-        sort: restored.sort,
-        order: restored.order,
-      }
-    }
-    return restored
-  })
+  const [initial] = useState(restoreFilters)
   const [autoRefresh, setAutoRefresh] = useState(() => readPreference(REFRESH_STORAGE_KEY, true, value => typeof value === 'boolean'))
+  const [drillContext, setDrillContext] = useState(() => drillFilters ? { source: drillSource, previous: initial, autoRefresh } : null)
+  const [filters, setFilters] = useState(() => drillFilters ? fromDrill(drillFilters, initial) : initial)
+  const [pins, setPins] = useState([])
+  const [comparing, setComparing] = useState(false)
+  const togglePin = useCallback(({ id, timestamp }) => {
+    setPins(current => {
+      if (current.some(pin => sameEvent(pin, { id, timestamp }))) return current.filter(pin => pin.id !== id)
+      const other = current.filter(pin => pin.id !== id)
+      return other.length < MAX_PINS ? [...other, { id, timestamp }] : current
+    })
+  }, [])
   const [expandedId, setExpandedId] = useState(null)
   const [detail, setDetail] = useState(null)
   const [detailRequest, setDetailRequest] = useState(0)
@@ -138,7 +150,6 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
   const columnsMenuRef = useRef(null)
   const scrollRef = useRef(null)
   const [showScrollTop, setShowScrollTop] = useState(false)
-  const [drillContext, setDrillContext] = useState(null)
   const [navigation, setNavigation] = useState(null)
 
   // Derive hidden log types: processing disabled AND confirmed zero records in DB
@@ -162,48 +173,39 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
     return hidden
   }, [wifiDisabled, systemDisabled, logTypeCounts])
 
-  // Apply drill filters from FlowView (F1/F4/F8)
+  // A temporary view never overwrites the previous search. Preserve it
+  // through nested drills as well as the source-specific return button.
   useEffect(() => {
     if (!drillFilters) return
     setExpandedId(null)
+    setComparing(false)
     setNavigation(null)
-    setFilters(prev => ({
-      ...DEFAULT_FILTERS,
-      ...flowDrillScope(drillFilters),
-      time_range: (drillFilters.time_from || drillFilters.time_to) ? null : (drillFilters.time_range || prev.time_range || readTimeRange()),
-      time_from: drillFilters.time_from || null,
-      time_to: drillFilters.time_to || null,
-      page: 1,
-      per_page: prev.per_page,
-      sort: prev.sort,
-      order: prev.order,
+    setDrillContext(current => ({
+      source: drillSource,
+      previous: current?.previous || filters,
+      autoRefresh: current?.autoRefresh ?? autoRefresh,
     }))
-    // Build display string for drill indicator banner
-    const parts = []
-    if (drillFilters.src_ip) parts.push(drillFilters.src_ip)
-    if (drillFilters.dst_ip) parts.push(drillFilters.dst_ip)
-    const label = parts.join(' \u2192 ')
-    const portProto = [
-      drillFilters.dst_port && `:${drillFilters.dst_port}`,
-      drillFilters.service,
-    ].filter(Boolean).join(' ')
-    setDrillContext(label + (portProto ? ` ${portProto}` : ''))
+    setFilters(prev => fromDrill(drillFilters, prev))
     onDrillConsumed?.()
   }, [drillFilters]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const clearDrill = useCallback(() => {
-    setDrillContext(null)
+  const clearDrill = () => {
     setNavigation(null)
-    setFilters(prev => ({ ...DEFAULT_FILTERS, per_page: prev.per_page, sort: prev.sort, order: prev.order }))
+    setFilters(drillContext.previous)
+    setAutoRefresh(drillContext.autoRefresh)
+    setDrillContext(null)
     window.dispatchEvent(new Event('returnFromDrill'))
-  }, [])
+  }
 
   useEffect(() => {
+    if (drillContext) return
     writePreference(FILTERS_STORAGE_KEY, filterSnapshot(filters))
     writePreference(LOG_PAGE_SIZE_KEY, filters.per_page)
     if (filters.time_range) writeTimeRange(filters.time_range)
-  }, [filters])
-  useEffect(() => { writePreference(REFRESH_STORAGE_KEY, autoRefresh) }, [autoRefresh])
+  }, [filters, drillContext])
+  useEffect(() => {
+    if (!drillContext) writePreference(REFRESH_STORAGE_KEY, autoRefresh)
+  }, [autoRefresh, drillContext])
 
   // Persist hidden columns to localStorage
   const toggleColumn = (key) => {
@@ -243,7 +245,8 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
   const cursor = navigation?.scopeKey === scopeKey ? navigation.cursor : null
   const cursorHistory = useRef({ scopeKey: null, pages: [] })
   const cursorMode = !filters.sort || filters.sort === 'timestamp'
-  const isRefreshing = autoRefresh && expandedId === null && page === 1 && !cursor
+  const elapsed = !!filters.time_to && Date.parse(filters.time_to) < Date.now()
+  const isRefreshing = autoRefresh && !elapsed && !comparing && expandedId === null && page === 1 && !cursor
   const params = { ...filters, page, sort: filters.sort || 'timestamp', order: filters.order || 'desc', exclude_groups: excludeGroups, count_mode: 'none', projection: 'table',
     pagination: cursorMode ? 'cursor' : 'offset', cursor: cursorMode ? cursor : null }
   const poll = useSerializedPoll({ params, fetcher: fetchLogs, enabled: isRefreshing })
@@ -285,8 +288,8 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
         if (controller.signal.aborted) return
         setDetail(data?.id === expandedId ? { id: expandedId, data } : { id: expandedId, error: true })
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setDetail({ id: expandedId, error: true })
+      .catch(error => {
+        if (!controller.signal.aborted) setDetail({ id: expandedId, error: true, removed: error?.status === 404 })
       })
     return () => controller.abort()
   }, [expandedId, detailRequest])
@@ -336,7 +339,6 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
   const handlePresetSelect = preset => {
     const next = buildLogPresetFilters(preset, filters, DEFAULT_FILTERS)
     if (preset.bypassProfile) setShowAll?.(true)
-    setDrillContext(null)
     handleFilterChange(next)
     return next
   }
@@ -349,16 +351,17 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
     <div className="log-stream">
       <div className="log-toolbar">
         <h1>Log stream</h1>
-        <button type="button" className="log-live" aria-pressed={live}
-          title={live ? 'Pause automatic updates' : 'Resume automatic updates on the latest page'}
+        <button type="button" className="log-live" aria-pressed={live} disabled={elapsed}
+          title={elapsed ? 'This range has ended. Use Refresh to check for late events.'
+            : live ? 'Pause automatic updates' : 'Resume automatic updates on the latest page'}
           onClick={() => {
             if (cursor || page > 1) { setNavigation(null); setAutoRefresh(true) }
             else setAutoRefresh(value => !value)
           }}>
-          <i />{live ? 'Live' : 'Paused'}
+          <i />{elapsed ? 'Fixed range' : live ? 'Live' : 'Paused'}
         </button>
         <div className="log-timings">
-          {!live && <span>Automatic requests stopped</span>}
+          {!live && <span>{elapsed ? 'Refresh for late events' : 'Automatic requests stopped'}</span>}
           {lastUpdate && <span>Updated {lastUpdate.toLocaleTimeString('en-GB')}</span>}
           {data.timings?.query_ms != null && <span title="Database query time">
             Page {Math.round(data.timings.query_ms)} ms{data.timings.count_ms != null ? ' · count ' + Math.round(data.timings.count_ms) + ' ms' : ''}
@@ -398,11 +401,16 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
       <div className="log-card">
         <div className="log-filters">
           {drillContext && <div className="log-drill">
-            <span>Opened from {drillContext}</span>
-            <button type="button" onClick={clearDrill} aria-label="Return to previous view"><X size={16} aria-hidden="true" /></button>
+            <button type="button" onClick={clearDrill}>
+              <ArrowLeft size={15} aria-hidden="true" />
+              {DRILL_TABS[drillContext.source] ? 'Back to ' + DRILL_TABS[drillContext.source] : 'Restore previous search'}
+            </button>
+            <span>Temporary filters</span>
+            <button type="button" onClick={() => { setDrillContext(null); onDrillKept?.() }}>Keep filters</button>
           </div>}
-          <FilterBar filters={filters} onChange={handleFilterChange} maxFilterDays={maxFilterDays} prefetchedInterfaces={prefetchedInterfaces} hiddenLogTypes={hiddenLogTypes} />
-          <FieldFilters compact filters={filters} onChange={handleFilterChange} presets={LOG_PRESETS} onPresetSelect={handlePresetSelect} profileApplied={!!excludeGroups} />
+          <FilterBar filters={filters} onChange={handleFilterChange} maxFilterDays={maxFilterDays} prefetchedInterfaces={prefetchedInterfaces}
+            hiddenLogTypes={drillContext ? undefined : hiddenLogTypes} focusSearch={focusSearch} onSearchFocused={onSearchFocused} />
+          <FieldFilters compact temporary={!!drillContext} filters={filters} onChange={handleFilterChange} presets={LOG_PRESETS} onPresetSelect={handlePresetSelect} profileApplied={!!excludeGroups} />
           {!loading && <ExclusionCounts counts={data.view_counts} unknown={Boolean(excludeGroups)} />}
         </div>
         {loadError && <div className="log-alert" role="alert">
@@ -420,7 +428,7 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
                 <a className="text-teal-400 underline hover:text-teal-300" href="https://github.com/gzeoneth/UniFi-Insights-Plus/blob/gzeon/insights-improvements/docs/dns-logging.md" target="_blank" rel="noreferrer">DNS logging guide</a>
               </p>
             </aside> :
-            <LogTable onHideAllow={handleHideAllow} logs={data.data} loading={loading} failed={!!loadError}
+            <LogTable pins={pins} onPin={togglePin} onHideAllow={handleHideAllow} logs={data.data} loading={loading} failed={!!loadError}
               expandedId={expandedId} onToggleExpand={handleToggleExpand} hiddenColumns={hiddenColumns}
               uiSettings={uiSettings} scrollRef={scrollRef} sort={filters.sort} order={filters.order} onSort={handleSort} />}
           </div>
@@ -429,6 +437,9 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
             <ArrowUp size={17} aria-hidden="true" />
           </button>}
         </div>
+
+        {pins.length > 0 && <PinTray pins={pins} onToggle={togglePin} onClear={() => setPins([])}
+          onCompare={() => setComparing(true)} />}
 
         {/* Pagination */}
         <Pagination
@@ -447,7 +458,11 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
           latestRelease={latestRelease}
         />
       </div>
-      {expandedId != null && <LogEventDialog rows={data.data} selectedId={expandedId} detail={detail}
+      {comparing && <ComparisonDialog pins={pins} onClose={() => setComparing(false)} onRemove={pin => {
+        if (pins.length <= 2) setComparing(false)
+        togglePin(pin)
+      }} />}
+      {expandedId != null && <LogEventDialog pins={pins} onPin={togglePin} rows={data.data} selectedId={expandedId} detail={detail}
         onSelect={setExpandedId} onRetry={() => setDetailRequest(value => value + 1)} hiddenColumns={hiddenColumns} />}
     </div>
   )

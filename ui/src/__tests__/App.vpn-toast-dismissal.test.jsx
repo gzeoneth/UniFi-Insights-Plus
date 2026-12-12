@@ -38,7 +38,6 @@ vi.mock('../api', () => ({
   fetchSavedViews: vi.fn(() => Promise.resolve({ views: [] })),
   fetchConfig: vi.fn(() => Promise.resolve({ ...baseConfig, ...configOverride })),
   fetchHealth: vi.fn(() => Promise.resolve({ status: 'ok', version: '3.3.0' })),
-  fetchLatestRelease: vi.fn(() => Promise.resolve(null)),
   dismissUpgradeModal: vi.fn(() => Promise.resolve()),
   dismissVpnToast: vi.fn(() => Promise.resolve({ success: true })),
   fetchInterfaces: vi.fn(() => Promise.resolve({ interfaces: [...mockInterfaces] })),

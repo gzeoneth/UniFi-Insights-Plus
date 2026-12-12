@@ -11,11 +11,11 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException
 
-from db import Database, estimate_log_count, get_config, is_external_db
+from db import Database, is_external_db, read_health_snapshot
 from enrichment import get_abuseipdb_stats
 from ingest_health import collection_state, receiver_state
 from ingest_runtime import status_path
-from deps import get_conn, put_conn, enricher_db, APP_VERSION
+from deps import get_conn, put_conn, APP_VERSION
 
 logger = logging.getLogger('api.health')
 
@@ -231,95 +231,115 @@ def ingest_health():
     return read_ingest_health()
 
 
-@router.get("/api/health")
-def health():
-    """Return service health, log count estimate, retention config, and storage stats."""
-    conn = None
+class _HealthSettings(dict):
+    """Use the existing retention and quota resolvers with one read snapshot."""
+    get_config = dict.get
+
+
+def _database_health(summary):
+    conn = get_conn()
     try:
-        conn = get_conn()
         with conn.cursor() as cur:
-            # Catalog estimate, not COUNT(*): on 100M+ rows the exact count takes
-            # 5-7s per call and causes /api/health 503s via statement_timeout.
-            total = estimate_log_count(cur)
-
-            # MIN/MAX on idx_logs_timestamp btree: two index edge lookups (~1ms)
-            cur.execute("SELECT MIN(timestamp), MAX(timestamp) FROM logs")
-            oldest, latest = cur.fetchone()
+            total, oldest, latest, settings = read_health_snapshot(cur)
+        detail = {}
+        if not summary:
+            # Storage and projection checks are optional. Preserve the basic
+            # reading even if the database account lacks a diagnostic grant.
+            storage = {}
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_database_size(current_database())")
+                    storage['db_size_bytes'] = cur.fetchone()[0]
+            except Exception:
+                conn.rollback()
+            detail['storage'] = storage
+            detail['dashboard_analytics'] = dashboard_analytics_status(conn)
         conn.commit()
+        return total, oldest, latest, _HealthSettings(settings or {}), detail
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        # No lease is needed for file metadata, snapshots or JSON encoding.
+        put_conn(conn)
 
-        # The shared retention resolver handles UI > env > default + validation.
-        retention_days = Database.resolve_retention_days(enricher_db).general
 
-        # AbuseIPDB rate limit stats (written by receiver process)
-        abuseipdb = get_abuseipdb_stats(enricher_db)
+def _maxmind_times():
+    last = None
+    try:
+        mtime = os.path.getmtime('/app/maxmind/GeoLite2-City.mmdb')
+        last = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+    except (OSError, ValueError, OverflowError):
+        pass
+    # geoipupdate runs on Wednesday and Saturday at 07:00 local time.
+    now = datetime.now().astimezone()
+    today = now.replace(hour=7, minute=0, second=0, microsecond=0)
+    for offset in range(8):
+        candidate = today + timedelta(days=offset)
+        if candidate.weekday() in (2, 5) and candidate > now:
+            return last, candidate.isoformat()
 
-        # MaxMind database info
-        maxmind_last_update = None
-        mmdb_path = '/app/maxmind/GeoLite2-City.mmdb'
-        try:
-            if os.path.exists(mmdb_path):
-                mtime = os.path.getmtime(mmdb_path)
-                maxmind_last_update = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
-        except Exception:
-            pass
 
-        # Calculate next MaxMind update (Wed=2, Sat=5 at 07:00 local)
-        maxmind_next_update = None
-        try:
-            now = datetime.now().astimezone()
-            target_time = now.replace(hour=7, minute=0, second=0, microsecond=0)
-            # Find next Wed(2) or Sat(5)
-            for days_ahead in range(1, 8):
-                candidate = target_time + timedelta(days=days_ahead)
-                if candidate.weekday() in (2, 5):  # Wed=2, Sat=5
-                    maxmind_next_update = candidate.isoformat()
-                    break
-            # Edge case: today is Wed/Sat and it's before 07:00
-            if now.weekday() in (2, 5) and now < target_time:
-                maxmind_next_update = target_time.isoformat()
-        except Exception:
-            pass
+def _public_quota(settings):
+    # Both sources are shared with a separate writer. Only the documented
+    # numeric budget fields and timestamps belong in a public health result.
+    try:
+        quota = get_abuseipdb_stats(settings)
+    except (OSError, ValueError, TypeError, AttributeError):
+        # A malformed optional provider snapshot does not make the API offline.
+        return None
+    if not isinstance(quota, dict):
+        return None
+    result = {key: _number(quota[key])
+              for key in ('limit', 'remaining', 'reset_at', 'paused_until') if key in quota}
+    # The receiver persists the reset header as decimal text.
+    reset_at = quota.get('reset_at')
+    if isinstance(reset_at, str) and re.fullmatch(r'[0-9]{1,16}', reset_at):
+        result['reset_at'] = reset_at
+    if isinstance(quota.get('quota_reset_pending'), bool):
+        result['quota_reset_pending'] = quota['quota_reset_pending']
+    updated = quota.get('updated_at')
+    if isinstance(updated, str) and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', updated):
+        result['updated_at'] = updated
+    return result or None
 
-        # Storage: database size + volume disk usage
-        storage = {}
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT pg_database_size(current_database())")
-                storage['db_size_bytes'] = cur.fetchone()[0]
-            conn.commit()
-        except Exception:
-            conn.rollback()
-        if not is_external_db():
+
+@router.get("/api/health")
+def health(summary: bool = False):
+    """Check current service state. Summary omits storage and detailed diagnostics."""
+    try:
+        total, oldest, latest, settings, detail = _database_health(summary)
+        if not summary and not is_external_db():
             try:
                 usage = shutil.disk_usage('/var/lib/postgresql/data')
-                storage['volume_total_bytes'] = usage.total
-                storage['volume_used_bytes'] = usage.used
-                storage['volume_available_bytes'] = usage.free
-            except Exception as e:
-                logger.warning("Failed to read disk usage for /var/lib/postgresql/data: %s", e)
+                detail['storage'].update(volume_total_bytes=usage.total,
+                                         volume_used_bytes=usage.used,
+                                         volume_available_bytes=usage.free)
+            except OSError as exc:
+                logger.warning('Volume usage unavailable (%s)', type(exc).__name__)
 
+        maxmind_last, maxmind_next = _maxmind_times()
         ingestion = read_ingest_health()
+        providers = ingestion['providers']
+        if summary:
+            ingestion = {key: ingestion[key] for key in (
+                'status', 'state', 'updated_at', 'age_seconds', 'reason', 'collection', 'stats'
+            ) if key in ingestion}
         return {
+            **detail,
             'ingestion': ingestion,
-            'dashboard_analytics': dashboard_analytics_status(conn),
-            'providers': ingestion['providers'],
+            'providers': providers,
             'total_logs_is_estimate': True,
             'status': 'ok',
             'version': APP_VERSION,
             'total_logs': total,
             'oldest_log_at': oldest.isoformat() if oldest else None,
             'latest_log': latest.isoformat() if latest else None,
-            'retention_days': retention_days,
-            'abuseipdb': abuseipdb,
-            'maxmind_last_update': maxmind_last_update,
-            'maxmind_next_update': maxmind_next_update,
-            'storage': storage,
+            'retention_days': Database.resolve_retention_days(settings).general,
+            'abuseipdb': _public_quota(settings),
+            'maxmind_last_update': maxmind_last,
+            'maxmind_next_update': maxmind_next,
         }
-    except Exception as e:
-        if conn is not None:
-            conn.rollback()
-        logger.exception("Health check failed")
+    except Exception as exc:
+        logger.error("Health check failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Service unavailable") from None
-    finally:
-        if conn is not None:
-            put_conn(conn)

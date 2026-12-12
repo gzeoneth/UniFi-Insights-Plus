@@ -2,7 +2,7 @@ import { ChevronDown, ListMinus, X } from 'lucide-react'
 import { createContext, useCallback, useContext, useMemo, useEffect, useRef, useState } from 'react'
 import { createSavedView, deleteSavedView, fetchSavedViews, fetchExclusionPreview } from '../api'
 import { FILTER_FIELDS, isValidFilterRules } from './FieldFilters'
-import { readPreference, writePreference } from '../lib/preferences'
+import { readPreference, removePreference, writePreference, writeTextPreference } from '../lib/preferences'
 import usePreference from '../hooks/usePreference'
 
 export const EXCLUSION_DEFAULT_KEY = 'unifi-log-insight:exclusion-default'
@@ -50,7 +50,7 @@ export function ExclusionCounts({ counts, unknown = false }) {
 }
 
 function storedDefault() {
-  try { return localStorage.getItem(EXCLUSION_DEFAULT_KEY) || '' } catch { return '' }
+  return String(readPreference(EXCLUSION_DEFAULT_KEY, '', value => /^\d{1,20}$/.test(String(value))))
 }
 
 function readSelection() {
@@ -117,12 +117,10 @@ export function ExclusionProfileProvider({ children }) {
   }
   const updateProfiles = value => { listRevision.current++; setProfiles(value) }
   const rememberDefault = id => {
-    try {
-      if (id) localStorage.setItem(EXCLUSION_DEFAULT_KEY, id)
-      else localStorage.removeItem(EXCLUSION_DEFAULT_KEY)
-      defaultIdRef.current = id
-      setDefaultId(id)
-    } catch { setError('This browser could not save the default profile.') }
+    const saved = id ? writeTextPreference(EXCLUSION_DEFAULT_KEY, String(id)) : removePreference(EXCLUSION_DEFAULT_KEY)
+    if (!saved) { setError('This browser could not save the default profile.'); return }
+    defaultIdRef.current = id
+    setDefaultId(id)
   }
   const clearDefaultFor = id => { if (defaultIdRef.current === id) rememberDefault('') }
   const openDraft = useCallback((row, filters = {}) => {

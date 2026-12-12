@@ -1,3 +1,4 @@
+import { Activity, ArrowRight, Database, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import useSerializedPoll from '../hooks/useSerializedPoll'
 import { apiFetch } from '../api'
 import { collectionStatus } from '../lib/collectionStatus'
@@ -13,10 +14,10 @@ const LABELS = {
   processing: 'Processing', delayed: 'Delayed',
 }
 const COLORS = {
-  ready: 'text-emerald-400', fresh: 'text-emerald-400',
-  error: 'text-red-400', stalled: 'text-red-400',
-  pending: 'text-amber-300', missing: 'text-amber-300', stale: 'text-amber-300',
-  delayed: 'text-amber-300', processing: 'text-gray-200',
+  ready: 'ops-good', fresh: 'ops-good',
+  error: 'ops-bad', stalled: 'ops-bad',
+  pending: 'ops-watch', missing: 'ops-watch', stale: 'ops-watch',
+  delayed: 'ops-watch', processing: 'ops-active',
 }
 const number = value => typeof value === 'number' ? value.toLocaleString() : '—'
 const age = seconds => seconds == null ? 'Not observed' : seconds < 60
@@ -34,31 +35,31 @@ const PHASES = {
   db_insert: 'Committing database batch', spool_ack: 'Acknowledging retry batch',
 }
 
-function Metric({ label, value, detail, state }) {
-  return (
-    <div className="border border-gray-800 rounded-lg p-3 min-w-0">
-      <dt className="text-xs text-gray-400">{label}</dt>
-      <dd className={`text-lg font-semibold mt-1 ${COLORS[state] || 'text-gray-200'}`}>
-        {value}
-        {detail && <p className="text-xs font-normal text-gray-500 mt-1">{detail}</p>}
-      </dd>
-    </div>
-  )
+function Metric({ label, value, detail, state, level }) {
+  return <div>
+    <dt>{label}</dt>
+    <dd className={COLORS[state] || ''}>{value}</dd>
+    {Number.isFinite(level?.used) && level.max > 0 && <dd className="ops-track" aria-hidden="true">
+      <span style={{ width: Math.max(0, Math.min(100, 100 * level.used / level.max)) + '%' }} />
+    </dd>}
+    {detail && <dd className="ops-note">{detail}</dd>}
+  </div>
 }
 
 const fetchDatabaseHealth = (_params, options) => apiFetch('/api/health', options)
 const fetchReceiverHealth = (_params, options) => apiFetch('/api/health/ingest', options)
 
-export default function CollectionHealth({ databasePoll }) {
-  return databasePoll ? <ReceiverHealth databasePoll={databasePoll} /> : <StandaloneHealth />
+export default function CollectionHealth({ databasePoll, onPerformance }) {
+  return databasePoll ? <ReceiverHealth databasePoll={databasePoll} onPerformance={onPerformance} />
+    : <StandaloneHealth onPerformance={onPerformance} />
 }
 
-function StandaloneHealth() {
+function StandaloneHealth({ onPerformance }) {
   const databasePoll = useSerializedPoll({ params: {}, fetcher: fetchDatabaseHealth, intervalMs: 60000 })
-  return <ReceiverHealth databasePoll={databasePoll} />
+  return <ReceiverHealth databasePoll={databasePoll} onPerformance={onPerformance} />
 }
 
-function ReceiverHealth({ databasePoll }) {
+function ReceiverHealth({ databasePoll, onPerformance }) {
   // PostgreSQL can be the stalled component. Its slower summary must never
   // hold up current receiver metrics or the next receiver-only refresh.
   const collectorPoll = useSerializedPoll({ params: {}, fetcher: fetchReceiverHealth, intervalMs: 10000 })
@@ -73,7 +74,7 @@ function ReceiverHealth({ databasePoll }) {
   const spool = ingestion?.spool || {}
   const enrichment = ingestion?.enrichment || {}
   const collection = collectionStatus(ingestion)
-  const state = snapshotError ? 'unavailable' : collection.receiverState
+  const state = snapshotError ? 'unavailable' : ingestion?.status === 'stale' ? 'stale' : collection.receiverState
   const fresh = ingestion?.status === 'fresh'
   const rates = fresh ? ingestion?.rates || {} : {}
   const rate = value => typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(1)}/s` : 'Unknown'
@@ -92,34 +93,37 @@ function ReceiverHealth({ databasePoll }) {
         : historyPaused ? 'Historical preparation paused' : 'Preparing history'
 
   return (
-    <section aria-label="Collection health" className="border border-gray-800 rounded-lg p-4 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <section aria-label="Collection health" className="ops-screen">
+      <div className="ops-panel-title">
         <div>
-          <h2 className="text-lg font-semibold text-gray-200">Collection health</h2>
-          <p className="text-xs text-gray-500 mt-1">Current receiver session · refreshes while this tab is visible</p>
+          <h2>Collection health</h2>
+          <p className="ops-note">{ingestion?.updated_at ? `Snapshot ${age(ingestion.age_seconds)}` : 'No receiver snapshot'}
+            {' · '}Updates every 10 seconds while visible</p>
         </div>
         <button type="button" onClick={() => {
           collectorPoll.refresh()
           if (!databasePoll.loading) databasePoll.refresh()
-        }} disabled={collectorPoll.loading}
-          className="text-xs text-teal-400 hover:text-teal-300 underline">Refresh health</button>
+        }} disabled={collectorPoll.loading} className="console-button">
+          <RefreshCw size={15} aria-hidden="true" className={collectorPoll.loading ? 'motion-safe:animate-spin' : ''} />
+          Refresh health
+        </button>
       </div>
       {!loaded ? <p role="status" className="text-sm text-gray-400">Loading collection health…</p> : <>
         {(databaseError || snapshotError || !fresh) && (
-          <p role="alert" className="text-sm text-amber-300">
+          <p role="alert" className="ops-alert">
             {databaseError && 'Database health is unavailable. '}
             {snapshotError ? 'Receiver health could not be loaded.' : !fresh
-              ? `Receiver snapshot is ${ingestion?.status || 'unavailable'}; current collection cannot be confirmed.` : ''}
+              ? `Receiver snapshot is ${ingestion?.status || 'unavailable'}. Current collection cannot be confirmed.` : ''}
           </p>
         )}
-        {stats.dropped > 0 && <p role="alert" className="text-sm text-amber-300">
-          Known collection loss this receiver session: {number(stats.dropped)} dropped rows/packets. This is a cumulative counter; it does not by itself indicate that collection is currently failing.
+        {stats.dropped > 0 && <p role="alert" className="ops-alert">
+          Known collection loss this receiver session · {number(stats.dropped)} dropped rows/packets. This total does not by itself indicate that collection is currently failing.
         </p>}
         {collection.processing && !collection.attentionRequired && <p role="status" className="text-sm text-gray-400">
-          Processing recent events. New events are being collected and written; this is normal.
+          Processing recent events. Some events may still be waiting for delivery.
         </p>}
-        {(reasons.length > 0 || parseLoss) && <p role="alert" className="text-sm text-amber-300">
-          Results may be incomplete: {reasons.includes('backlog_lag') ? 'events are taking longer than expected to be written. ' : ''}
+        {(reasons.length > 0 || parseLoss) && <p role="alert" className="ops-alert">
+          Results may be incomplete. {reasons.includes('backlog_lag') ? 'Queued events are taking longer than expected to be written. ' : ''}
           {reasons.includes('queue_pressure') ? 'The receiver queue is nearing capacity. ' : ''}
           {reasons.includes('delivery_retry') ? 'Database delivery is retrying after a failure. ' : ''}
           {parseLoss ? 'Some packets could not be parsed and are missing from searchable events. ' : ''}
@@ -127,75 +131,98 @@ function ReceiverHealth({ databasePoll }) {
           {reasons.some(reason => ['stale_snapshot', 'unavailable_snapshot'].includes(reason)) ? 'Current receiver status cannot be confirmed. ' : ''}
           An empty result does not prove that no matching traffic occurred.
         </p>}
-        <dl className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <Metric label="Incoming rate" value={rate(rates.received_per_second)}
-            detail="UDP packets received" />
-          <Metric label="Write rate" value={rate(rates.inserted_per_second)}
-            detail="New rows committed to PostgreSQL" />
+        <dl className="ops-strip ops-panel">
+          <Metric label="Receiver" value={LABELS[state] || 'Unknown'} state={state}
+            detail={ingestion?.last_receive_at
+              ? <span title={new Date(ingestion.last_receive_at * 1000).toLocaleString()}>Last packet received {age(ingestion.receive_age_seconds)}</span>
+              : fresh ? 'No UDP packet observed this session' : 'Last packet time unavailable'} />
+          <Metric label="Incoming rate" value={rate(rates.received_per_second)} detail="UDP packets received" />
+          <Metric label="Write rate" value={rate(rates.inserted_per_second)} detail="Rows committed to PostgreSQL" />
           <Metric label="Current loss rate" value={rate(rates.dropped_per_second)}
             state={rates.dropped_per_second > 0 ? 'error' : undefined}
-            detail="Dropped rows/packets during the sampled window" />
-          <Metric label="Rate window" value={rates.window_seconds == null ? 'Unknown' : `${Math.round(rates.window_seconds)} seconds`}
-            detail="Packets and rows differ when events are filtered or retried. A zero loss rate does not erase historical loss." />
+            detail={rates.window_seconds == null ? 'Sample window unknown' : `Drops over ${Math.round(rates.window_seconds)} seconds`} />
         </dl>
-        {analytics && <div aria-label="Dashboard acceleration" className="border border-gray-800 rounded-lg p-3 text-sm">
-          <p className="font-semibold">Dashboard acceleration · {analyticsLabel}</p>
-          <p className="text-xs text-gray-500 mt-1">
-            {analytics.enabled && analytics.healthy && hasAnalyticsCoverage && !analytics.complete
-              ? `History from ${analyticsCoverage.toLocaleString()} is ready. ` : ''}
-            {analytics.enabled && !analytics.complete
-              ? `${number(analytics.rows_backfilled)} historical rows checked. ` : ''}
-            {historyPaused ? 'Older history preparation is paused. New events continue updating analytics. ' : ''}
-            Unprepared history and filters needing raw messages use standard queries with the full records.
-          </p>
-        </div>}
-        <dl className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <Metric label="Receiver" value={LABELS[state] || state} state={state}
-            detail={ingestion?.updated_at ? `Snapshot ${age(ingestion.age_seconds)}` : 'No receiver snapshot'} />
-          <Metric label="Last packet received" value={age(ingestion?.receive_age_seconds)}
-            detail={ingestion?.last_receive_at ? new Date(ingestion.last_receive_at * 1000).toLocaleString() : 'No UDP packet observed this session'} />
-          <Metric label="Waiting in memory" value={`${number(queue.depth)} / ${number(queue.capacity)}`}
-            detail={queue.depth > 0 ? `Oldest packet ${age(queue.oldest_age_seconds)}` : queue.depth === 0 ? 'No packets waiting' : 'Queue depth unavailable'} />
-          <Metric label="Saved for retry" value={number(spool.rows)} state={spool.failed ? 'error' : undefined}
-            detail={`${bytes(spool.bytes)} / ${bytes(spool.max_bytes)}${spool.failed ? ' · storage error' : ''}${spool.rows > 0 ? ` · oldest row ${age(spool.oldest_age_seconds)}` : ''}`} />
-        </dl>
-        <dl className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
-          {[
-            ['received', 'Packets received'], ['inserted', 'Rows committed'],
-            ['duplicates', 'Replays acknowledged'], ['filtered', 'Filtered by settings'],
-            ['failed', 'Unparseable packets'], ['dropped', 'Known dropped rows/packets'],
-          ].map(([key, label]) => (
-            <div key={key}><dt className="text-xs text-gray-400">{label}</dt>
-              <dd className={`text-lg font-semibold ${key === 'dropped' && stats[key] ? 'text-red-400' : 'text-gray-200'}`}>{number(stats[key])}</dd>
-            </div>
-          ))}
-        </dl>
-        <p className="text-xs text-gray-500">
-          Queue overflow: {number(stats.queue_dropped)} · Retry storage overflow/failure: {number(stats.spool_dropped)} ·
-          {' '}Database write failures: {number(stats.flush_errors)} · Parser exceptions: {number(stats.parse_exceptions)}
-        </p>
-        <dl className="grid grid-cols-2 gap-3">
-          <Metric label="Database batch sends" value={number(stats.delivery_attempts)}
-            detail="All delivery attempts, including retries. This counts batches, not rows." />
-          <Metric label="Retry batch sends" value={stats.retry_attempts == null ? 'Unknown' : number(stats.retry_attempts)}
-            detail={stats.retry_attempts == null ? 'This snapshot does not report a separate retry count.' : 'Sends containing rows from a previously failed delivery.'} />
-        </dl>
-        <dl className="grid grid-cols-2 gap-3">
-          {Object.entries({ producer: 'Packet processing worker', delivery: 'Database delivery worker' }).map(([key, label]) => {
-            const worker = fresh ? ingestion?.workers?.[key] : null
-            const workerState = worker?.failed ? 'error' : worker?.alive === true ? 'ready' : worker?.alive === false ? 'stalled' : 'unknown'
-            return <Metric key={key} label={label} value={LABELS[workerState]} state={workerState}
-              detail={PHASES[worker?.phase] || (worker?.busy_since ? 'Working on a batch' : undefined)} />
-          })}
-        </dl>
-        <details className="border border-gray-800 rounded-lg p-3">
+
+        <div className="ops-duo">
+          <div className="ops-panel">
+            <h3><Activity size={16} aria-hidden="true" />Delivery pipeline</h3>
+            <dl className="ops-levels">
+              <Metric label="Waiting in memory" value={`${number(queue.depth)} / ${number(queue.capacity)}`}
+                level={{ used: queue.depth, max: queue.capacity }}
+                detail={queue.depth > 0 ? `Oldest packet ${age(queue.oldest_age_seconds)}` : queue.depth === 0 ? 'No packets waiting' : 'Queue depth unavailable'} />
+              <Metric label="Saved for retry" value={number(spool.rows)} state={spool.failed ? 'error' : undefined}
+                level={{ used: spool.bytes, max: spool.max_bytes }}
+                detail={`${bytes(spool.bytes)} / ${bytes(spool.max_bytes)}${spool.failed ? ' · storage error' : ''}${spool.rows > 0 ? ` · oldest row ${age(spool.oldest_age_seconds)}` : ''}`} />
+            </dl>
+            <dl className="ops-workers">
+              {Object.entries({ producer: 'Packet processing worker', delivery: 'Database delivery worker' }).map(([key, label]) => {
+                const worker = fresh ? ingestion?.workers?.[key] : null
+                const workerState = worker?.failed ? 'error' : worker?.alive === true ? 'ready' : worker?.alive === false ? 'stalled' : 'unknown'
+                return <Metric key={key} label={label} value={LABELS[workerState]} state={workerState}
+                  detail={PHASES[worker?.phase] || (worker?.busy_since ? 'Working on a batch' : undefined)} />
+              })}
+            </dl>
+          </div>
+
+          <div className="ops-panel">
+            <h3><Database size={16} aria-hidden="true" />Receiver session</h3>
+            <dl className="ops-counts">
+              {[
+                ['received', 'Packets received'], ['inserted', 'Rows committed'],
+                ['duplicates', 'Replays acknowledged'], ['filtered', 'Filtered by settings'],
+                ['failed', 'Unparseable packets'], ['dropped', 'Known dropped rows/packets'],
+              ].map(([key, label]) => (
+                <Metric key={key} label={label} value={number(stats[key])}
+                  state={['dropped', 'failed'].includes(key) && stats[key] > 0 ? 'error' : undefined} />
+              ))}
+            </dl>
+            <p className="ops-note">Counters reset when the receiver restarts. Filtering and retries affect totals.
+              UDP packets lost before reaching this process are not counted.</p>
+          </div>
+        </div>
+
+        <div className="ops-panel ops-split">
+          <div>
+            <h3><SlidersHorizontal size={16} aria-hidden="true" />Database</h3>
+            <p className="ops-note">{health && typeof health.total_logs === 'number' ? `Database rows · approximately ${number(health.total_logs)}`
+              : databasePoll.loading ? 'Loading database summary…' : 'Database estimate unavailable'}</p>
+            {analytics && <div aria-label="Dashboard acceleration" className="ops-analytics">
+              <p>Dashboard acceleration · <strong>{analyticsLabel}</strong></p>
+              <p className="ops-note">
+                {analytics.enabled && analytics.healthy && hasAnalyticsCoverage && !analytics.complete
+                  ? `History from ${analyticsCoverage.toLocaleString()} is ready. ` : ''}
+                {analytics.enabled && !analytics.complete
+                  ? `${number(analytics.rows_backfilled)} historical rows checked. ` : ''}
+                {historyPaused ? 'Older history preparation is paused. New events continue updating analytics. ' : ''}
+                Unprepared history and filters needing raw messages use standard queries with the full records.
+              </p>
+            </div>}
+          </div>
+          {onPerformance && <button type="button" className="console-button" onClick={onPerformance}>
+            Inspect requests <ArrowRight size={15} aria-hidden="true" />
+          </button>}
+        </div>
+
+        <details className="ops-panel">
           <summary className="text-sm text-gray-300 cursor-pointer">Collection performance details</summary>
-          <p className="text-xs text-gray-500 mt-3">Timings describe this receiver session. Parsing and enrichment run per event; retry storage and database timings run per batch. Compare each stage with itself over time.</p>
-          <dl className="grid grid-cols-2 lg:grid-cols-4 gap-3 my-3">
-            <Metric label="Staging rate" value={rate(rates.staged_per_second)} detail="Rows saved to durable retry storage" />
+          <p className="ops-note">Parsing and enrichment run per event. Storage and delivery timings measure batches.</p>
+          <dl className="ops-strip ops-diagnostics">
+            <Metric label="Staging rate" value={rate(rates.staged_per_second)} detail="Rows saved to retry storage" />
             <Metric label="Batch size" value={number(batch.size)} detail={batch.flush_interval_seconds == null ? 'Flush interval unknown' : `Flush after ${batch.flush_interval_seconds} seconds`} />
-            <Metric label="Pending batch rows" value={number(batch.pending)} detail="Parsed rows awaiting durable staging" />
-            <Metric label="In-flight rows" value={number(batch.inflight)} detail="Rows currently being processed; not yet durable" />
+            <Metric label="Pending batch rows" value={number(batch.pending)} detail="Waiting for durable staging" />
+            <Metric label="In-flight rows" value={number(batch.inflight)} detail="Currently being processed" />
+          </dl>
+          <dl className="ops-workers">
+            <Metric label="Database batch sends" value={number(stats.delivery_attempts)}
+              detail="All delivery attempts, including retries" />
+            <Metric label="Retry batch sends" value={stats.retry_attempts == null ? 'Unknown' : number(stats.retry_attempts)}
+              detail={stats.retry_attempts == null ? 'This snapshot does not report a separate retry count.' : 'Batches with previously failed rows'} />
+          </dl>
+          <dl className="ops-counts">
+            <Metric label="Queue overflow" value={number(stats.queue_dropped)} />
+            <Metric label="Retry storage overflow/failure" value={number(stats.spool_dropped)} />
+            <Metric label="Database write failures" value={number(stats.flush_errors)} />
+            <Metric label="Parser exceptions" value={number(stats.parse_exceptions)} />
           </dl>
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left" aria-label="Collection stage timings">
@@ -209,7 +236,7 @@ function ReceiverHealth({ databasePoll }) {
           </div>
           {fresh && ingestion?.slow_operations?.length > 0 && <div className="mt-4">
             <h3 className="text-xs font-medium text-gray-300">Recent operations over one second</h3>
-            <p className="text-xs text-gray-500 mt-1">Last 32 completed operations this session; a past delay does not mean collection is currently stalled.</p>
+            <p className="text-xs text-gray-500 mt-1">Up to 32 recent delays. A past delay does not mean collection is currently stalled.</p>
             <ul className="text-xs text-gray-400 mt-2 space-y-1">{ingestion.slow_operations.slice(-32).reverse().map((operation, index) => (
               <li key={`${operation.finished_at}-${index}`}>
                 {new Date(operation.finished_at * 1000).toLocaleString()} · {STAGES.find(([key]) => key === operation.stage)?.[1] || 'Collection operation'} · {milliseconds(operation.duration_ms)}
@@ -217,29 +244,19 @@ function ReceiverHealth({ databasePoll }) {
             ))}</ul>
           </div>}
         </details>
-        <div className="border-t border-gray-800 pt-4">
-          <h3 className="text-xs font-medium text-gray-300 mb-3">Enrichment providers</h3>
-          <dl className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <div className="ops-panel">
+          <h3>Enrichment providers</h3>
+          <dl className="ops-providers">
             {PROVIDERS.map(([key, label]) => {
               const providerState = fresh ? ingestion?.providers?.[key]?.status || 'unknown' : 'unknown'
-              return <div key={key}><dt className="text-xs text-gray-400">{label}</dt>
-                <dd className={`text-sm mt-1 ${COLORS[providerState] || 'text-gray-400'}`}>{LABELS[providerState] || providerState}</dd>
-              </div>
+              return <Metric key={key} label={label} value={LABELS[providerState] || 'Unknown'} state={providerState} />
             })}
           </dl>
-          <p className="text-xs text-gray-500 mt-3">
-            Provider states come from local configuration, loaded files and background work. This page does not run live provider checks.
-            First events can arrive before DNS or reputation data is available.
-          </p>
-          <p className={`text-xs mt-2 ${enrichment.dropped > 0 ? 'text-amber-300' : 'text-gray-500'}`}>
-            Skipped enrichment jobs: {number(enrichment.dropped)}. This counts skipped enrichment work, not dropped log rows. Missing enrichment can leave DNS or reputation fields unavailable.
+          <p className="ops-note">Based on local configuration, files and background work. Providers are not queried from this page.</p>
+          <p className={enrichment.dropped > 0 ? 'ops-watch' : 'ops-note'}>
+            Skipped enrichment jobs: {number(enrichment.dropped)}. This counts skipped enrichment work, not dropped log rows.
           </p>
         </div>
-        <p className="text-xs text-gray-500 border-t border-gray-800 pt-3">
-          Database rows: {health ? `approximately ${number(health.total_logs)}` : databasePoll.loading ? 'loading' : 'unavailable'}.
-          {' '}Receiver metrics refresh every ten seconds, independently of the database summary.
-          {' '}Counters reset when the receiver restarts. UDP cannot confirm every event sent by the gateway; packets lost before reaching this process are not counted.
-        </p>
       </>}
     </section>
   )

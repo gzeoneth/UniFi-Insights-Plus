@@ -1,3 +1,6 @@
+import { beginMeasurement } from './lib/requestTimings'
+import { cacheGeneration } from './lib/sessionCache'
+
 const BASE = '/api'
 
 function buildQS(params) {
@@ -14,19 +17,23 @@ function buildQS(params) {
 let onAuthExpired = null
 export function setAuthExpiredHandler(handler) { onAuthExpired = handler; pendingReads.clear() }
 
+function requireCurrentSession(started) {
+  if (started !== cacheGeneration()) throw new DOMException('Session changed', 'AbortError')
+}
+
 export async function apiFetch(url, options = {}) {
-  const resp = await fetch(url, { credentials: 'include', ...options })
-  if (resp.status === 401 && onAuthExpired) {
-    onAuthExpired()
-    throw new Error('Session expired')
-  }
+  const started = cacheGeneration()
+  const resp = await apiFetchRaw(url, options)
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({}))
+    requireCurrentSession(started)
     const err = new Error(body.detail || `API error: ${resp.status}`)
     err.status = resp.status
     throw err
   }
-  return resp.json()
+  const data = await resp.json()
+  requireCurrentSession(started)
+  return data
 }
 
 /**
@@ -36,8 +43,13 @@ export async function apiFetch(url, options = {}) {
  * and handle non-OK responses appropriately.
  */
 async function apiFetchRaw(url, options = {}) {
+  const started = cacheGeneration()
+  const finish = beginMeasurement(url)
   const resp = await fetch(url, { credentials: 'include', ...options })
+  requireCurrentSession(started)
+  finish(resp)
   if (resp.status === 401 && onAuthExpired) {
+    pendingReads.clear()
     onAuthExpired()
     throw new Error('Session expired')
   }
@@ -61,11 +73,13 @@ export async function fetchStats(timeRange = '24h', params = {}) {
 }
 
 export async function fetchStatsOverview(timeRange = '24h', params = {}, options = {}) {
-  return apiFetch(`${BASE}/stats/overview?${buildQS({ time_range: timeRange, ...params })}`, options)
+  const { bounds, ...request } = options
+  return apiFetch(`${BASE}/stats/overview?${buildQS({ time_range: timeRange, ...params, bounds })}`, request)
 }
 
 export async function fetchStatsCharts(timeRange = '24h', params = {}, options = {}) {
-  return apiFetch(`${BASE}/stats/charts?${buildQS({ time_range: timeRange, ...params })}`, options)
+  const { bounds, ...request } = options
+  return apiFetch(`${BASE}/stats/charts?${buildQS({ time_range: timeRange, ...params, bounds })}`, request)
 }
 
 export async function fetchStatsTables(timeRange = '24h', params = {}, options = {}) {
@@ -76,8 +90,8 @@ export async function fetchSecuritySummary(params = {}, options = {}) {
   return apiFetch(`${BASE}/security/summary?${buildQS(params)}`, options)
 }
 
-export async function fetchHealth(options = {}) {
-  return apiFetch(`${BASE}/health`, options)
+export async function fetchHealth({ summary, ...options } = {}) {
+  return apiFetch(`${BASE}/health${summary ? '?summary=true' : ''}`, options)
 }
 
 export async function fetchAbuseIPDBStatus() {
@@ -124,11 +138,13 @@ export async function fetchHostDetail(params = {}, options = {}) {
 // Never reuse a settled response, or a read started before a mutation.
 const pendingReads = new Map()
 function sharedRead(path) {
-  if (pendingReads.has(path)) return pendingReads.get(path)
+  const generation = cacheGeneration()
+  const hit = pendingReads.get(path)
+  if (hit?.generation === generation) return hit.result
   const result = apiFetch(BASE + path, { signal: AbortSignal.timeout(15000) }).finally(() => {
-    if (pendingReads.get(path) === result) pendingReads.delete(path)
+    if (pendingReads.get(path)?.result === result) pendingReads.delete(path)
   })
-  pendingReads.set(path, result)
+  pendingReads.set(path, { generation, result })
   return result
 }
 
@@ -150,8 +166,9 @@ export async function deleteSavedView(id) {
 
 // ── Threat Map API ──────────────────────────────────────────────────────────
 
-export async function fetchLogsBatch(ids) {
+export async function fetchLogsBatch(ids, options = {}) {
   return apiFetch(`${BASE}/logs/batch`, {
+    ...options,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ids })
@@ -474,34 +491,10 @@ export async function testPiholeConnection(params) {
 
 // ── Version Check ────────────────────────────────────────────────────────────
 
-export async function fetchLatestRelease(currentVersion) {
-  // Beta builds: include pre-releases when finding the latest
-  if (currentVersion && currentVersion.includes('-beta')) {
-    const resp = await fetch(
-      'https://api.github.com/repos/jmasarweh/unifi-log-insight/releases?per_page=10'
-    )
-    if (!resp.ok) return null
-    const data = await resp.json()
-    // Skip extension releases (ext-v*) — only match app releases (v*)
-    const appRelease = data.find(r => /^v\d/.test(r.tag_name))
-    if (!appRelease) return null
-    return { tag: appRelease.tag_name, url: appRelease.html_url, body: appRelease.body || '', prerelease: appRelease.prerelease }
-  }
-  // Stable builds: /releases/latest may return ext-v* releases, so fetch
-  // a batch and find the first app release (v* without ext- prefix)
+export async function fetchAllReleases({ signal } = {}) {
   const resp = await fetch(
-    'https://api.github.com/repos/jmasarweh/unifi-log-insight/releases?per_page=10'
-  )
-  if (!resp.ok) return null
-  const data = await resp.json()
-  const appRelease = data.find(r => /^v\d/.test(r.tag_name) && !r.prerelease)
-  if (!appRelease) return null
-  return { tag: appRelease.tag_name, url: appRelease.html_url, body: appRelease.body || '' }
-}
-
-export async function fetchAllReleases() {
-  const resp = await fetch(
-    'https://api.github.com/repos/jmasarweh/unifi-log-insight/releases'
+    'https://api.github.com/repos/jmasarweh/UniFi-Insights-Plus/releases',
+    { signal, credentials: 'omit', referrerPolicy: 'no-referrer' }
   )
   if (!resp.ok) return null
   const data = await resp.json()
@@ -590,8 +583,8 @@ export async function updateSessionTtl(hours) {
   })
 }
 
-export async function fetchProxyToken() {
-  return apiFetch(`${BASE}/auth/proxy-token`)
+export async function fetchProxyToken(options = {}) {
+  return apiFetch(`${BASE}/auth/proxy-token`, { ...options, cache: 'no-store' })
 }
 
 // ── Token API ───────────────────────────────────────────────────────────────

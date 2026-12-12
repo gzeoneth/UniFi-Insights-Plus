@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import useSerializedPoll from './useSerializedPoll'
-import { readCacheEntry, removeCache, writeCache, CACHE_TTL_MS } from '../lib/sessionCache'
+import { cacheGeneration, readCacheEntry, removeCache, writeCache, CACHE_TTL_MS } from '../lib/sessionCache'
 
-// Read session storage only when a request is due, never during rendering.
+// Read cached results only when a request is due, never during rendering.
 // Revisiting a cached range must not reset its lifetime to another ten minutes.
 export default function useDashboardTier(tier, timeRange, excludeGroups, fetcher,
   { ready = true, cache = true } = {}) {
@@ -26,9 +26,10 @@ export default function useDashboardTier(tier, timeRange, excludeGroups, fetcher
       setIntervalMs(CACHE_TTL_MS)
       setRefreshing(true)
       try {
+        const started = cacheGeneration()
         const data = await fetcher(params.timeRange, { exclude_groups: params.excludeGroups }, options)
         if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid dashboard response')
-        if (cache && !options.signal.aborted) writeCache('dashboard', discriminator, data)
+        if (cache && !options.signal.aborted) writeCache('dashboard', discriminator, data, started)
         return { data, fetchedAt: Date.now() }
       } finally {
         setRefreshing(false)

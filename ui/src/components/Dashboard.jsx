@@ -1,5 +1,6 @@
-import { memo } from 'react'
-import { Ban, CheckCircle2, FileText, RefreshCw, ShieldAlert } from 'lucide-react'
+import { memo, useMemo } from 'react'
+import { showLogs } from '../lib/dashboardDrill'
+import { ArrowUpRight, Ban, CheckCircle2, FileText, RefreshCw, ShieldAlert } from 'lucide-react'
 import { useExclusionProfile, ExclusionCounts } from './ExclusionProfiles'
 import { formatNumber } from '../utils'
 import useDashboardTier from '../hooks/useDashboardTier'
@@ -11,10 +12,10 @@ import DashboardRankings from './DashboardRankings'
 import './Dashboard.css'
 
 const METRICS = [
-  ['total', 'Total logs', FileText, 'var(--accent)', 'All log types'],
-  ['allowed', 'Allowed', CheckCircle2, 'var(--dash-allowed)', 'Firewall events'],
-  ['blocked', 'Blocked', Ban, 'var(--dash-blocked)', 'Across log types'],
-  ['threats', 'IP reputation', ShieldAlert, 'var(--dash-redirect)', 'AbuseIPDB score > 50'],
+  ['total', 'Total logs', FileText, 'var(--accent)', 'All log types', {}],
+  ['allowed', 'Allowed', CheckCircle2, 'var(--dash-allowed)', 'Firewall events', { log_type: 'firewall', rule_action: 'allow' }],
+  ['blocked', 'Blocked', Ban, 'var(--dash-blocked)', 'Across log types', { rule_action: 'block' }],
+  ['threats', 'IP reputation', ShieldAlert, 'var(--dash-redirect)', 'AbuseIPDB score > 50', { threat_min: 51 }],
 ]
 const TYPES = { firewall: 'Firewall', dns: 'DNS', dhcp: 'DHCP', wifi: 'Wi-Fi', ids: 'IDS', system: 'System' }
 const DIRECTIONS = { inbound: 'Inbound', outbound: 'Outbound', inter_vlan: 'Inter-VLAN', nat: 'NAT', local: 'Local', vpn: 'VPN' }
@@ -42,14 +43,17 @@ function Tier({ title, state, placeholder, children }) {
   </>
 }
 
-const Metrics = memo(function Metrics({ data, filtered }) {
+const Metrics = memo(function Metrics({ data, filtered, scope }) {
   return <>
     {filtered && <ExclusionCounts counts={data.view_counts} />}
     <dl className="dash-metrics">
-      {METRICS.map(([key, title, Icon, color, hint]) => (
-        <div className="dash-card" key={key}>
+      {METRICS.map(([key, title, Icon, color, hint, filters]) => (
+        <div className="dash-card dash-action" key={key}>
           <dt className="flex items-center justify-between gap-1">
-            {title}<Icon size={17} aria-hidden="true" color={color} />
+            <button type="button" aria-label={'View logs for ' + title} onClick={() => showLogs({ ...scope, ...filters })}>
+              {title}<ArrowUpRight size={13} aria-hidden="true" />
+            </button>
+            <Icon size={17} aria-hidden="true" color={color} />
           </dt>
           <dd>
             <div className="dash-value">{formatNumber(data[key])}</div>
@@ -61,7 +65,7 @@ const Metrics = memo(function Metrics({ data, filtered }) {
   </>
 })
 
-const Breakdown = memo(function Breakdown({ title, counts, labels }) {
+const Breakdown = memo(function Breakdown({ title, counts, labels, field, scope }) {
   const items = Object.entries(counts || {}).sort((a, b) => b[1] - a[1])
   const total = items.reduce((sum, [, n]) => sum + n, 0)
   return (
@@ -71,7 +75,9 @@ const Breakdown = memo(function Breakdown({ title, counts, labels }) {
         <dl className="dash-breakdown">
           {items.map(([key, count]) => (
             <div key={key}>
-              <dt className="truncate">{Object.hasOwn(labels, key) ? labels[key] : key}</dt>
+              <dt className="truncate">{Object.hasOwn(labels, key) ? (
+                <button className="dash-link" onClick={() => showLogs({ ...scope, [field]: key })}>{labels[key]}</button>
+              ) : key}</dt>
               <dd className="contents">
                 <span className="dash-track" aria-hidden="true"><span style={{ width: `${count * 100 / total}%` }} /></span>
                 <span className="text-right font-medium">{formatNumber(count)}</span>
@@ -84,16 +90,18 @@ const Breakdown = memo(function Breakdown({ title, counts, labels }) {
   )
 })
 
-export default function Dashboard({ maxFilterDays }) {
+export default function Dashboard({ maxFilterDays, active = true }) {
   const { excludeGroups } = useExclusionProfile()
   const [timeRange, setTimeRange, visibleRanges] = useTimeRange(maxFilterDays)
   const fetchers = useDashboardFetchers()
   // Queue misses in display order. Each cache hit can render immediately,
   // including lower sections while an earlier request is still running.
-  const overview = useDashboardTier('overview', timeRange, excludeGroups, fetchers.overview)
-  const charts = useDashboardTier('charts', timeRange, excludeGroups, fetchers.charts)
-  const security = useDashboardTier('security', timeRange, null, fetchers.security, { cache: false })
-  const tables = useDashboardTier('tables', timeRange, excludeGroups, fetchers.tables)
+  const overview = useDashboardTier('overview', timeRange, excludeGroups, fetchers.overview, { ready: active })
+  const cutoff = overview.data?.time_from
+  const scope = useMemo(() => cutoff ? { time_from: cutoff } : { time_range: timeRange }, [cutoff, timeRange])
+  const charts = useDashboardTier('charts', timeRange, excludeGroups, fetchers.charts, { ready: active })
+  const security = useDashboardTier('security', timeRange, null, fetchers.security, { ready: active, cache: false })
+  const tables = useDashboardTier('tables', timeRange, excludeGroups, fetchers.tables, { ready: active })
   const tiers = [overview, charts, security, tables]
   const busy = tiers.some(tier => tier.refreshing || tier.loading)
   const oldest = Math.min(...tiers.map(tier => tier.fetchedAt || Infinity))
@@ -126,18 +134,18 @@ export default function Dashboard({ maxFilterDays }) {
           </div>
         </div>
         <Tier title="Overview" state={overview} placeholder="metrics">
-          <Metrics data={overview.data} filtered={!!excludeGroups} />
+          <Metrics data={overview.data} scope={scope} filtered={!!excludeGroups} />
         </Tier>
         <Tier title="Charts" state={charts} placeholder="pair">
-          <DashboardCharts data={charts.data} timeRange={timeRange} />
+          <DashboardCharts key={timeRange} data={charts.data} timeRange={timeRange} />
         </Tier>
         <Tier title="Security events" state={security} placeholder="security">
           <SecuritySummaryContent data={security.data} filtered={!!excludeGroups} />
         </Tier>
         {overview.data && (
           <div className="dash-pair">
-            <Breakdown title="Log types" counts={overview.data.by_type} labels={TYPES} />
-            <Breakdown title="Traffic directions" counts={overview.data.by_direction} labels={DIRECTIONS} />
+            <Breakdown title="Log types" counts={overview.data.by_type} labels={TYPES} field="log_type" scope={scope} />
+            <Breakdown title="Traffic directions" counts={overview.data.by_direction} labels={DIRECTIONS} field="direction" scope={scope} />
           </div>
         )}
         <Tier title="Rankings" state={tables} placeholder="pair">

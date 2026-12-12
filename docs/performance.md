@@ -10,6 +10,22 @@ Pausing Log Stream stops its automatic row requests. Hidden tabs also suspend po
 
 API and MCP callers retain exact counts and offset pagination by default. Opt into `count_mode=none` and `pagination=cursor` for timestamp browsing. Use `next_cursor` to advance and `page_cursor` to repeat or count the current page, keeping the original filters. `total`, `pages` and `view_counts` are null when counts are skipped. `timings.query_ms` measures page-query work. `timings.count_ms` measures the optional count. The first cursor boundary is part of the count when one was requested and part of the page query otherwise. Neither includes HTTP transit or serialization.
 
+## Investigating events in .17
+
+Use the search icon or Ctrl+K (⌘K on Mac) to open Quick actions. Type an IPv4 or IPv6 address or CIDR prefix to search both endpoints. Press / outside an editor to focus the raw message search. Opening the menu does not issue a data request.
+
+- Select a Dashboard metric or breakdown to open matching logs. The overview's server cutoff stays fixed, so newer arrivals can join the results. Ranking shortcuts use the selected relative window. The current exclusion profile remains active.
+- Select a chart bar, or use the arrow keys and Enter. Inspect all events or a specific firewall action. The first interval respects the cutoff. Calendar boundaries use the database time zone, including daylight saving changes. The inclusive log query ends one microsecond before the next interval. Completed windows wait for manual refresh.
+- Pin two to four rows and choose **Compare**. One batch request retrieves the events when comparison opens. Changes are relative to the first pin. A missing or replaced event is flagged. Leaving Log Stream clears pins.
+- In Operations → Performance, inspect the last 60 eligible requests in this tab. Browser time ends at the response headers. SQL includes query execution and row retrieval. Check pool wait and admission separately. The reported stages overlap and should not be added together. No URL, filter value, payload or response body goes into this list. The panel generates no benchmark traffic.
+- The header uses a compact health response every 30 seconds while visible. Operations and Settings request the detailed health report every minute. The collection monitor has its own cadence. The public health route still defaults to the full response. Release notes open locally and fetch upstream history only on request.
+
+## Database startup and shutdown in .17
+
+The fork Compose template gives Supervisor up to seven minutes to stop the service. PostgreSQL stops last and has up to five minutes for a clean fast shutdown after client processes stop. Check corresponding timeouts in external service managers. A health probe that succeeds during the ten-minute startup grace period reports readiness immediately.
+
+After an unclean stop, [PostgreSQL can sync data files before recovery](https://www.postgresql.org/docs/16/runtime-config-error-handling.html). Check whether elapsed time and files advance. Avoid restarting a server making progress. The API and receiver wait with increasing delays up to ten seconds on recognized English startup or recovery responses. Other failures retain the finite retry budget. If progress stops, inspect database messages, disk space, storage health and available memory. Readiness still requires the API to reach PostgreSQL. Check fresh parsed events independently after startup. UDP traffic sent while collection is down may be lost.
+
 ## Database reads in .16
 
 The initial cursor page and the global event ID limit share one database statement when counts are skipped. An exact count can return the limit from its own snapshot. Each page resolves the latest inventory records once per distinct address. Equal recency values use the same label ordering in the page, event details and Flow View.

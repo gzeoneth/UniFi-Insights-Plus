@@ -119,16 +119,44 @@ def is_external_db() -> bool:
     return host not in ('127.0.0.1', 'localhost', 'localhost.localdomain', '::1', '')
 
 
+def _postgres_recovering(error):
+    # libpq may only provide text during connection setup. SQLSTATE 57P03
+    # alone is ambiguous because PostgreSQL also uses it while shutting down.
+    message = (error.diag.message_primary or str(error)).lower()
+    return any(reason in message for reason in (
+        'the database system is starting up',
+        'the database system is in recovery mode',
+        'the database system is not yet accepting connections',
+    ))
+
+
 def wait_for_postgres(conn_params: dict, max_retries: int = 30, delay: float = 2.0):
-    """Wait for PostgreSQL to be ready. Used by both receiver and API."""
-    for i in range(max_retries):
+    """Allow long recovery without restarting either worker or changing PostgreSQL."""
+    failures = 0
+    started = time.monotonic()
+    next_progress = started
+    recovery_delay = delay
+    while failures < max_retries:
         try:
             conn = psycopg2.connect(**conn_params)
             conn.close()
-            logger.info("PostgreSQL is ready.")
+            logger.info("PostgreSQL is ready after %ds.", time.monotonic() - started)
             return
-        except psycopg2.OperationalError:
-            logger.warning("Waiting for PostgreSQL... (%d/%d)", i + 1, max_retries)
+        except psycopg2.OperationalError as exc:
+            now = time.monotonic()
+            if _postgres_recovering(exc):
+                # Explicit startup replies do not consume the ordinary retry
+                # budget. Keep probing the same target until it accepts us.
+                if now >= next_progress:
+                    logger.warning("PostgreSQL startup or recovery in progress. "
+                                   "Waited %ds, retrying in %gs.", now - started, recovery_delay)
+                    next_progress = now + 30
+                time.sleep(recovery_delay)
+                recovery_delay = min(10.0, recovery_delay * 2)
+                continue
+            failures += 1
+            recovery_delay = delay
+            logger.warning("Waiting for PostgreSQL... (%d/%d)", failures, max_retries)
             time.sleep(delay)
     logger.critical("PostgreSQL not available after %d retries. Check DB_HOST, DB_PORT, "
                     "DB_USER, DB_PASSWORD, network connectivity, and firewall rules.", max_retries)
@@ -192,6 +220,18 @@ def estimate_log_count(cur) -> int:
     cur.execute(_LOGS_ROW_ESTIMATE_SQL)
     row = cur.fetchone()
     return row[0] if row else 0
+
+
+def read_health_snapshot(cur):
+    """Read the estimate, both index edges and only the health settings at once."""
+    cur.execute(f"""
+        SELECT COALESCE(({_LOGS_ROW_ESTIMATE_SQL}), 0),
+               (SELECT MIN(timestamp) FROM logs),
+               (SELECT MAX(timestamp) FROM logs),
+               (SELECT jsonb_object_agg(key, value) FROM system_config
+                WHERE key IN ('retention_days', 'dns_retention_days', 'abuseipdb_rate_limit'))
+    """)
+    return cur.fetchone()
 
 
 def recent_firewall_cutoff(cur):

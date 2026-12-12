@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BookmarkPlus, ListFilter, Plus, X } from 'lucide-react'
 import { createSavedView, deleteSavedView, fetchSavedViews } from '../api'
 import { logFilterFingerprint } from '../lib/logPresets'
@@ -13,7 +13,7 @@ const validSelection = value => value && typeof value === 'object' && !Array.isA
   && typeof value.selected === 'string' && value.selected.length <= 128
   && typeof value.fingerprint === 'string' && value.fingerprint.length <= 32768
 
-export default function FieldFilters({ compact = false, filters, onChange, savedViews = true, presets = [], onPresetSelect, profileApplied = false, selectionStorageKey = VIEW_SELECTION_KEY }) {
+export default function FieldFilters({ compact = false, filters, onChange, savedViews = true, presets = [], onPresetSelect, profileApplied = false, selectionStorageKey = VIEW_SELECTION_KEY, temporary = false }) {
   const [rules, setRules] = useState(() => readFilterRules(filters.filter_rules))
   const [showEditor, setShowEditor] = useState(false)
   const [showSave, setShowSave] = useState(false)
@@ -23,6 +23,7 @@ export default function FieldFilters({ compact = false, filters, onChange, saved
   const [initialSelection] = useState(() => savedViews ? readPreference(selectionStorageKey, null, validSelection) : null)
   const [selected, setSelected] = useState(initialSelection?.selected || '')
   const [viewSnapshot, setViewSnapshot] = useState(initialSelection?.fingerprint || null)
+  const previousSelection = useRef(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const selectedPreset = presets.find(preset => selected === `builtin:${preset.id}`)
@@ -31,8 +32,19 @@ export default function FieldFilters({ compact = false, filters, onChange, saved
   const presetCurrent = selectedPreset && selectionCurrent
   useEffect(() => {
     if (!savedViews) return
+    if (temporary) {
+      previousSelection.current ??= { selected, viewSnapshot }
+      return
+    }
+    const previous = previousSelection.current
+    previousSelection.current = null
+    if (!selectionCurrent && previous?.selected && previous.viewSnapshot === fingerprint) {
+      setSelected(previous.selected)
+      setViewSnapshot(previous.viewSnapshot)
+      return
+    }
     writePreference(selectionStorageKey, { selected: selectionCurrent ? selected : '', fingerprint: selectionCurrent ? fingerprint : '' })
-  }, [savedViews, selectionCurrent, selected, fingerprint, selectionStorageKey])
+  }, [savedViews, selectionCurrent, selected, viewSnapshot, fingerprint, selectionStorageKey, temporary])
   useEffect(() => setRules(readFilterRules(filters.filter_rules)), [filters.filter_rules])
   useEffect(() => setConfirmDelete(false), [selected, selectionCurrent])
   const reloadViews = async () => {

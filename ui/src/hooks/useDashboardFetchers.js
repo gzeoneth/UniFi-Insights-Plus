@@ -7,11 +7,11 @@ import { createRequestQueue } from '../lib/requestQueue'
 export default function useDashboardFetchers() {
   return useMemo(() => {
     const enqueue = createRequestQueue()
-    const wrap = fetcher => (timeRange, params, options = {}) =>
-      enqueue(() => fetcher(timeRange, params, options), options.signal)
+    const wrap = (fetcher, bounds = false) => (timeRange, params, options = {}) =>
+      enqueue(() => fetcher(timeRange, params, bounds ? { ...options, bounds } : options), options.signal)
     return {
-      overview: wrap(fetchStatsOverview),
-      charts: wrap(fetchStatsCharts),
+      overview: wrap(fetchStatsOverview, true),
+      charts: wrap(fetchStatsCharts, true),
       // Security always covers the whole range, even with a traffic profile.
       security: wrap((timeRange, _, options) => fetchSecuritySummary({ time_range: timeRange }, options)),
       tables: wrap(fetchStatsTables),

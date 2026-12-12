@@ -1,5 +1,6 @@
 """Dashboard statistics endpoint."""
 
+import calendar
 import ipaddress
 import logging
 from datetime import datetime, timedelta, timezone
@@ -236,6 +237,29 @@ def _chart_bucket(time_range):
     return {'1h': '5m', '6h': '15m'}.get(time_range, _get_bucket(time_range))
 
 
+def _period_ends(cur, bucket, rows):
+    """Exclusive calendar boundaries in the same time zone as date_trunc."""
+    if not rows:
+        return {}
+    periods = [row['period'] for row in rows]
+    if cur.connection.get_parameter_status('TimeZone') in ('UTC', 'Etc/UTC', 'GMT', 'Etc/GMT'):
+        result = {}
+        for period in periods:
+            start = datetime.fromisoformat(period)
+            days = (calendar.monthrange(start.year, start.month)[1] if bucket == 'month'
+                    else 7 if bucket == 'week' else 1)
+            result[period] = (start + timedelta(days=days)).isoformat()
+        return result
+    # A day can span a clock change. Ask PostgreSQL once for the returned
+    # buckets only, including cached series. Never read the events again.
+    with phase('query'), phase('stats_charts'):
+        cur.execute("""
+            SELECT period, date_trunc(%s, period::timestamptz + %s::interval) AS end_at
+            FROM unnest(%s::text[]) AS starts(period)
+        """, [bucket, '1 ' + bucket, periods])
+        return {row['period']: row['end_at'].isoformat() for row in cur.fetchall()}
+
+
 def _query_overview(cur, cutoff, scope=None, *, source='logs'):
     sql, params = overview_query(cutoff, scope, source=source)
     with phase('query'), phase('stats_overview'):
@@ -295,6 +319,7 @@ def get_stats(
 def get_stats_overview(
     time_range: str = Query("24h", description="1h,6h,24h,7d,30d,60d"),
     exclude_groups: Optional[str] = None,
+    bounds: bool = False,
 ):
     """Lightweight traffic overview: total, allowed, blocked, threats, direction breakdown.
 
@@ -316,6 +341,7 @@ def get_stats_overview(
         with phase('commit'):
             conn.commit()
         return {
+            **({'time_from': cutoff.isoformat()} if bounds else {}),
             'time_range': time_range,
             **summary,
         }
@@ -358,6 +384,7 @@ def get_stats_tables(
 def get_stats_charts(
     time_range: str = Query("24h", description="1h,6h,24h,7d,30d,60d"),
     exclude_groups: Optional[str] = None,
+    bounds: bool = False,
 ):
     """Time-series chart data: logs over time and traffic by action."""
     cutoff = parse_time_range(time_range)
@@ -378,9 +405,13 @@ def get_stats_charts(
                 shared[1] if shared is not None else
                 _query_timeseries(cur, cutoff, bucket, scope=scope, source=source))
 
+            limits = {'time_from': cutoff.isoformat()} if bounds else {}
+            if bounds and bucket in ('day', 'week', 'month'):
+                limits['period_ends'] = _period_ends(cur, bucket, logs_over_time)
         with phase('commit'):
             conn.commit()
         return {
+            **limits,
             'logs_over_time': logs_over_time,
             'logs_per_hour': logs_over_time,  # backward-compat alias
             'traffic_by_action': traffic_by_action,

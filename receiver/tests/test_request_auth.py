@@ -74,7 +74,6 @@ def auth_stack(monkeypatch):
     auth = importlib.import_module('routes.auth')
     mcp = importlib.import_module('routes.mcp')
     monkeypatch.setattr(auth, '_auth_enabled', lambda: True)
-    monkeypatch.setattr(auth, 'log_proxy_token', lambda: None)
     monkeypatch.setattr(mcp, '_require_mcp_enabled', lambda: None)
     monkeypatch.setattr(mcp, '_validate_origin', lambda req: None)
     monkeypatch.setattr(mcp, '_handle_tool_call', lambda name, args: {'ok': True})

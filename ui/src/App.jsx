@@ -7,11 +7,14 @@ import ViewBoundary from './components/ViewBoundary'
 import { DashboardSkeleton, ThreatMapSkeleton } from './components/PanelSkeletons'
 import FlowViewSkeleton from './components/FlowViewSkeleton'
 import Login from './components/Login'
-import { fetchHealth, fetchConfig, fetchLatestRelease, dismissUpgradeModal, dismissVpnToast, fetchInterfaces, updateUiSettings, fetchUniFiSettings, fetchAuthStatus, fetchAuthMe, authLogout, setAuthExpiredHandler } from './api'
+import { fetchHealth, fetchConfig, dismissUpgradeModal, dismissVpnToast, fetchInterfaces, updateUiSettings, fetchUniFiSettings, fetchAuthStatus, fetchAuthMe, authLogout, setAuthExpiredHandler } from './api'
 import { loadInterfaceLabels } from './utils'
 import { isVpnInterface } from './vpnUtils'
 import useSerializedPoll from './hooks/useSerializedPoll'
-import { readPreference, writePreference, writeTextPreference } from './lib/preferences'
+import { clearConsoleSession, notifySignOut, LOGOUT_KEY } from './lib/consoleSession'
+import { cacheGeneration } from './lib/sessionCache'
+import { isFlowHostIp } from './lib/flowPreferences'
+import { dismissed, readPreference, writePreference, writeTextPreference } from './lib/preferences'
 
 const SetupWizard = React.lazy(() => import('./components/SetupWizard'))
 const SettingsOverlay = React.lazy(() => import('./components/SettingsOverlay'))
@@ -20,7 +23,15 @@ const Operations = React.lazy(() => import('./components/Operations'))
 const ThreatMap = React.lazy(() => import('./components/ThreatMap'))
 const FlowView = React.lazy(() => import('./components/FlowView'))
 
-const fetchStatusHealth = (_params, options) => fetchHealth(options)
+const QuickActions = React.lazy(() => import('./components/QuickActions'))
+const fetchStatusHealth = ({ summary }, options) => fetchHealth({ ...options, summary })
+const releaseNotes = [
+  'Open matching logs from dashboard cards and chart intervals.',
+  'Use Quick actions to look up an address or jump to a panel.',
+  'Pin up to four events and compare their fields side by side.',
+  'Review request and database timings in Operations → Performance.',
+  'Enable Shared browser in Security to forget filters on reload and sign-out.',
+].join('\n')
 
 function LoadingSplash() {
   return <div role="status" className="flex items-center justify-center h-dvh">
@@ -28,21 +39,12 @@ function LoadingSplash() {
   </div>
 }
 
-/** Validate an IP-like string (IPv4 dotted-decimal or IPv6 hex+colon). */
-function isValidIpFormat(ip) {
-  if (!ip || ip.length > 45) return false
-  // IPv4: 1-3 digits separated by dots
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return true
-  // IPv6: hex groups with colons (including :: compressed and mixed v4-mapped)
-  if (/^[0-9a-fA-F:]+$/.test(ip) && ip.includes(':')) return true
-  return false
-}
 const VALID_RANGES = new Set(['1h','6h','24h','7d','30d','60d','90d','180d','365d'])
 
 function parseDrill(hash) {
   const params = new URLSearchParams(hash.split('?')[1] || '')
   const ip = params.get('ip')
-  if (!isValidIpFormat(ip)) return null
+  if (!isFlowHostIp(ip)) return null
   const drill = { [params.get('dir') === 'dst' ? 'dst_ip' : 'src_ip']: ip }
   const range = params.get('range')
   if (VALID_RANGES.has(range)) drill.time_range = range
@@ -59,15 +61,19 @@ export default function App() {
     return valid.includes(hash) ? hash : readPreference('unifi-log-insight:active-tab', 'logs', value => valid.includes(value))
   })
   useEffect(() => { writePreference('unifi-log-insight:active-tab', activeTab) }, [activeTab])
-  const healthPoll = useSerializedPoll({ params: {}, fetcher: fetchStatusHealth, intervalMs: 15000 })
-  const health = healthPoll.data
+  const [actionsOpen, setActionsOpen] = useState(false)
+  const [focusSearch, setFocusSearch] = useState(null)
+  const clearFocusSearch = useCallback(() => setFocusSearch(null), [])
+  const [sectionRequest, setSectionRequest] = useState(null)
   const [healthRequest, setHealthRequest] = useState(0)
   const navigate = useCallback((tab, openHealth = false) => {
-    if (openHealth) setHealthRequest(count => count + 1)
+    setSectionRequest(tab === 'operations' && openHealth ? { panel: openHealth === true ? 'health' : openHealth } : null)
+    if (openHealth === true) setHealthRequest(count => count + 1)
+    setFocusSearch(null)
+    if (tab !== 'logs') setLogsDrill(null)
     setDrillSource(null)
     setActiveTab(tab)
   }, [])
-  const [latestRelease, setLatestRelease] = useState(null)
   const [showWizard, setShowWizard] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [settingsInitialSection, setSettingsInitialSection] = useState(null)
@@ -84,6 +90,7 @@ export default function App() {
   const [logsDrill, setLogsDrill] = useState(null)
   const clearLogsDrill = useCallback(() => setLogsDrill(null), [])
   const [drillSource, setDrillSource] = useState(null)
+  const clearDrillSource = useCallback(() => setDrillSource(null), [])
   const activeTabRef = useRef(activeTab)
   activeTabRef.current = activeTab
   const drillSourceRef = useRef(drillSource)
@@ -105,6 +112,53 @@ export default function App() {
   const [authState, setAuthState] = useState('loading') // 'loading', 'login', 'authenticated', 'none'
   const [signOutState, setSignOutState] = useState(null)
   const [authStatus, setAuthStatus] = useState(null) // response from /api/auth/status
+
+  const signedIn = authState === 'authenticated' || authState === 'none'
+  const summary = !signedIn || (!showSettings && activeTab !== 'operations')
+  const healthPoll = useSerializedPoll({
+    params: { summary, authState }, fetcher: fetchStatusHealth,
+    ready: authState !== 'loading' && !signOutState, enabled: signedIn,
+    intervalMs: summary ? 30000 : 60000, cancelObsolete: true,
+  })
+  const health = healthPoll.data
+  const latestRelease = useMemo(() => health?.version ? {
+    tag: 'v' + health.version, body: releaseNotes, local: true,
+  } : null, [health?.version])
+
+  function chooseAction(action) {
+    setActionsOpen(false)
+    if (action.settings) {
+      setSettingsInitialSection(action.settings)
+      setShowSettings(true)
+    } else if (action.filters) {
+      setDrillSource(activeTab === 'logs' ? drillSource || 'quick' : activeTab)
+      setLogsDrill({ log_type: null, ...action.filters })
+      setActiveTab('logs')
+    } else {
+      if (!action.focus || activeTab !== 'logs') navigate(action.tab, action.panel)
+      if (action.focus) setFocusSearch({ field: action.focus })
+    }
+  }
+
+  const consoleReady = signedIn && configLoaded && !signOutState && !showSettings && !showWizard && !showUpgradeModal && !startupError
+  useEffect(() => {
+    if (!consoleReady || actionsOpen) return
+    const shortcut = e => {
+      if (e.defaultPrevented || e.isComposing || e.repeat || e.altKey || e.shiftKey ||
+          e.target.closest?.('input, select, textarea, [contenteditable]') ||
+          document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]')) return
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setActionsOpen(true)
+      } else if (!e.metaKey && !e.ctrlKey && e.key === '/') {
+        e.preventDefault()
+        if (activeTabRef.current !== 'logs') navigate('logs')
+        setFocusSearch({ field: 'search' })
+      }
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  }, [consoleReady, actionsOpen, navigate])
 
   // Persist URL-derived theme to localStorage so Settings reads the correct value
   useEffect(() => {
@@ -169,7 +223,9 @@ export default function App() {
       loadInterfaceLabels(prefetched)
       return Promise.resolve(prefetched)
     }
+    const started = cacheGeneration()
     return fetchConfig().then(cfg => {
+      if (started !== cacheGeneration()) return
       setConfig(cfg)
       setUiSettings(cfg)
       loadInterfaceLabels(cfg)
@@ -177,23 +233,56 @@ export default function App() {
     })
   }
 
+  const forgetSession = useCallback(() => {
+    clearConsoleSession()
+    setConfig(null)
+    setConfigLoaded(false)
+    setUiSettings(null)
+    loadInterfaceLabels({})
+    setAllInterfaces(null)
+    setUnlabeledVpn([])
+    setMapFlyTo(null)
+    setDrillSource(null)
+    setLogsDrill(null)
+    setLogsPaused(false)
+    setSettingsReconfig(false)
+    setSettingsInitialSection(null)
+    setShowSettings(false)
+    setShowWizard(false)
+    setActionsOpen(false)
+    setFocusSearch(null)
+    setSectionRequest(null)
+    setShowUpgradeModal(false)
+    setDismissChecked(false)
+    setShowMigrationBanner(false)
+    setShowVpnToast(false)
+    setShowWanToast(false)
+    setShowUnifiToast(false)
+    setShowProxyToast(false)
+    setStartupError('')
+  }, [])
+
   // Auth bootstrap — ref so onAuthEnabled() can also arm the 401 handler
   const bootstrapDoneRef = useRef(false)
 
   useEffect(() => {
     let mounted = true
+    clearConsoleSession()
     bootstrapDoneRef.current = false
 
     // Only activate the expired handler after bootstrap confirms auth is active.
     // Otherwise, early 401s from parallel API calls (fetchConfig, fetchHealth, etc.)
     // would prematurely flip to the login screen before authStatus is set.
-    setAuthExpiredHandler(() => {
-      if (mounted && bootstrapDoneRef.current) {
-        setStartupError('')
-        setConfigLoaded(false)
-        setAuthState('login')
-      }
-    })
+    const expire = () => {
+      if (!mounted || !bootstrapDoneRef.current) return
+      forgetSession()
+      setAuthState('login')
+    }
+    const onStorage = event => {
+      if (event.key === LOGOUT_KEY && event.newValue) expire()
+    }
+    window.addEventListener('storage', onStorage)
+    setAuthExpiredHandler(expire)
 
     fetchAuthStatus()
       .then(async (status) => {
@@ -214,11 +303,12 @@ export default function App() {
         // Auth enabled, has users — check session
         try {
           const me = await fetchAuthMe()
+          if (!mounted) return
           if (me.authenticated) {
             bootstrapDoneRef.current = true
             setAuthState('authenticated')
             // Direct HTTPS does not need the reverse proxy trust header.
-            if (!status.is_https && !status.proxy_trusted && !sessionStorage.getItem('proxy_toast_dismissed')) {
+            if (!status.is_https && !status.proxy_trusted && !dismissed('proxy_toast_dismissed')) {
               setShowProxyToast(true)
             }
           } else {
@@ -226,6 +316,7 @@ export default function App() {
             setAuthState('login')
           }
         } catch {
+          if (!mounted) return
           bootstrapDoneRef.current = true
           setAuthState('login')
         }
@@ -236,9 +327,10 @@ export default function App() {
 
     return () => {
       mounted = false
+      window.removeEventListener('storage', onStorage)
       setAuthExpiredHandler(null)
     }
-  }, [])
+  }, [forgetSession])
 
   // Load config + interface labels after auth resolves
   useEffect(() => {
@@ -262,7 +354,7 @@ export default function App() {
         // Check for auto-migrated users (empty labels = defaults)
         if (cfg.setup_complete !== false &&
             Object.keys(cfg.interface_labels || {}).length === 0 &&
-            !localStorage.getItem('migration_banner_dismissed')) {
+            !readPreference('migration_banner_dismissed')) {
           setShowMigrationBanner(true)
         }
         // Log-detection deprecation modal (Phase 1 transition)
@@ -336,10 +428,11 @@ export default function App() {
     if (authState === 'loading' || authState === 'login') return
     if (!config || !configLoaded) return
     if (!config.unifi_enabled) return
-    const dismissed = sessionStorage.getItem('unifi_toast_dismissed')
-    if (dismissed) return
+    const alreadyDismissed = dismissed('unifi_toast_dismissed')
+    if (alreadyDismissed) return
+    const started = cacheGeneration()
     fetchUniFiSettings().then(data => {
-      if (data.host && data.api_key_set && data.status?.connected === false) {
+      if (started === cacheGeneration() && data.host && data.api_key_set && data.status?.connected === false) {
         setShowUnifiToast(true)
       }
     }).catch(() => {})
@@ -351,27 +444,10 @@ export default function App() {
     if ((config.wan_interfaces || []).length < 2) return
     const ipMap = config.wan_ip_by_iface || {}
     if (Object.keys(ipMap).length > 0) return // Already has WAN IP mapping
-    const dismissed = localStorage.getItem('wan_toast_dismissed')
+    const dismissed = readPreference('wan_toast_dismissed')
     if (dismissed && Date.now() - parseInt(dismissed) < 7 * 24 * 3600 * 1000) return
     setShowWanToast(true)
   }, [config, configLoaded])
-
-  useEffect(() => {
-    if (!health?.version) return
-    const cached = sessionStorage.getItem('latest_release')
-    if (cached) {
-      try {
-        const { data, ts } = JSON.parse(cached)
-        if (Date.now() - ts < 3600000) { setLatestRelease(data); return }
-      } catch { /* ignore */ }
-    }
-    fetchLatestRelease(health.version).then(release => {
-      if (release) {
-        setLatestRelease(release)
-        sessionStorage.setItem('latest_release', JSON.stringify({ data: release, ts: Date.now() }))
-      }
-    }).catch(() => { /* An offline console can still display the installed version. */ })
-  }, [health?.version])
 
   // Listen for "View on map" events from LogDetail
   useEffect(() => {
@@ -389,7 +465,7 @@ export default function App() {
       setDrillSource(activeTabRef.current)
       // Ranked addresses include all event types with this action.
       // The Flow graph and its IP pairs are specifically firewall events.
-      setLogsDrill(activeTabRef.current === 'dashboard' ? { ...e.detail, log_type: null } : e.detail)
+      setLogsDrill(activeTabRef.current === 'dashboard' ? { log_type: null, ...e.detail } : e.detail)
       setActiveTab('logs')
     }
     window.addEventListener('drillToLogs', handler)
@@ -418,7 +494,7 @@ export default function App() {
   useEffect(() => {
     const handler = () => {
       if (drillSourceRef.current) {
-        setActiveTab(drillSourceRef.current)
+        if (drillSourceRef.current !== 'quick') setActiveTab(drillSourceRef.current)
         setDrillSource(null)
       }
     }
@@ -450,9 +526,10 @@ export default function App() {
 
   const signOut = async () => {
     setSignOutState('pending')
-    setConfigLoaded(false)
+    forgetSession()
     try {
       await authLogout()
+      notifySignOut()
       setAuthState('login')
       setSignOutState(null)
     } catch {
@@ -489,7 +566,7 @@ export default function App() {
         proxyTrusted={authStatus?.proxy_trusted}
         isEmbedded={isEmbedded}
         version={health?.version}
-        onSuccess={() => setAuthState('authenticated')}
+        onSuccess={() => { clearConsoleSession(); setAuthState('authenticated') }}
       />
     )
   }
@@ -595,7 +672,7 @@ export default function App() {
           <button
             onClick={() => {
               setShowMigrationBanner(false)
-              localStorage.setItem('migration_banner_dismissed', '1')
+              writeTextPreference('migration_banner_dismissed', '1')
             }}
             className="text-blue-400 hover:text-blue-300 ml-4"
           >
@@ -619,7 +696,7 @@ export default function App() {
           <button
             onClick={() => {
               setShowProxyToast(false)
-              sessionStorage.setItem('proxy_toast_dismissed', '1')
+              dismissed('proxy_toast_dismissed', '1')
             }}
             className="text-amber-400 hover:text-amber-300 ml-4"
           >
@@ -643,7 +720,7 @@ export default function App() {
           <button
             onClick={() => {
               setShowUnifiToast(false)
-              sessionStorage.setItem('unifi_toast_dismissed', '1')
+              dismissed('unifi_toast_dismissed', '1')
             }}
             className="text-red-400 hover:text-red-300 ml-4"
           >
@@ -667,7 +744,7 @@ export default function App() {
           <button
             onClick={() => {
               setShowWanToast(false)
-              localStorage.setItem('wan_toast_dismissed', String(Date.now()))
+              writeTextPreference('wan_toast_dismissed', String(Date.now()))
             }}
             className="text-blue-400 hover:text-blue-300 ml-4"
           >
@@ -705,29 +782,36 @@ export default function App() {
         </div>
       )}
 
-      <ConsoleHeader activeTab={activeTab} navigate={navigate} health={health} failed={Boolean(healthPoll.error)}
+      <Suspense fallback={null}>
+        {actionsOpen && <QuickActions onChoose={chooseAction} onClose={() => setActionsOpen(false)} />}
+      </Suspense>
+      <ConsoleHeader openActions={() => setActionsOpen(true)} activeTab={activeTab} navigate={navigate} health={health} failed={Boolean(healthPoll.error)}
         theme={theme} toggleTheme={toggleTheme} embedded={isEmbedded} settings={() => setShowSettings(true)}
         logout={authState === 'authenticated' ? signOut : null} />
       <ProfileNotice activeTab={activeTab} />
       <main className="flex-1 min-h-0 overflow-hidden">
         <ProfileGate activeTab={activeTab}>
-        <ViewBoundary key={drillSource === 'flow-view' ? 'flow-view' : activeTab}>
-        {activeTab === 'logs' && <LogStream version={health?.version} latestRelease={latestRelease} maxFilterDays={maxFilterDays} drillFilters={logsDrill} onDrillConsumed={clearLogsDrill} interfaces={allInterfaces} onPauseChange={onLogsPauseChange} uiSettings={uiSettings} />}
-        <Suspense fallback={<DashboardSkeleton />}>
-          {activeTab === 'dashboard' && <Dashboard maxFilterDays={maxFilterDays} />}
-          {activeTab === 'operations' && <Operations healthRequest={healthRequest} databasePoll={healthPoll} />}
-        </Suspense>
-        <Suspense fallback={<FlowViewSkeleton />}>
-          {(activeTab === 'flow-view' || drillSource === 'flow-view') && (
-            <div className={activeTab !== 'flow-view' ? 'hidden' : 'contents'}>
+        {activeTab === 'logs' && <ViewBoundary><LogStream version={health?.version} latestRelease={latestRelease} maxFilterDays={maxFilterDays} drillFilters={logsDrill} drillSource={drillSource} focusSearch={focusSearch} onSearchFocused={clearFocusSearch} onDrillConsumed={clearLogsDrill} onDrillKept={clearDrillSource} interfaces={allInterfaces} onPauseChange={onLogsPauseChange} uiSettings={uiSettings} /></ViewBoundary>}
+        {(activeTab === 'dashboard' || drillSource === 'dashboard') && (
+          <div className={activeTab === 'dashboard' ? 'contents' : 'hidden'}>
+            <ViewBoundary fallback={<DashboardSkeleton />}>
+              <Dashboard active={activeTab === 'dashboard'} maxFilterDays={maxFilterDays} />
+            </ViewBoundary>
+          </div>
+        )}
+        {activeTab === 'operations' && <ViewBoundary fallback={<DashboardSkeleton />}>
+          <Operations sectionRequest={sectionRequest} healthRequest={healthRequest} databasePoll={healthPoll} />
+        </ViewBoundary>}
+        {(activeTab === 'flow-view' || drillSource === 'flow-view') && (
+          <div className={activeTab === 'flow-view' ? 'contents' : 'hidden'}>
+            <ViewBoundary fallback={<FlowViewSkeleton />}>
               <FlowView maxFilterDays={maxFilterDays} />
-            </div>
-          )}
-        </Suspense>
-        <Suspense fallback={<ThreatMapSkeleton />}>
-          {activeTab === 'threat-map' && <ThreatMap maxFilterDays={maxFilterDays} flyTo={mapFlyTo} onFlyToDone={clearMapFlyTo} />}
-        </Suspense>
-        </ViewBoundary>
+            </ViewBoundary>
+          </div>
+        )}
+        {activeTab === 'threat-map' && <ViewBoundary fallback={<ThreatMapSkeleton />}>
+          <ThreatMap maxFilterDays={maxFilterDays} flyTo={mapFlyTo} onFlyToDone={clearMapFlyTo} />
+        </ViewBoundary>}
         </ProfileGate>
       </main>
     </div>

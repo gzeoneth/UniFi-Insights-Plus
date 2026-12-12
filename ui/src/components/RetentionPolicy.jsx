@@ -1,80 +1,198 @@
 import { useEffect, useState } from 'react'
 import { apiFetch } from '../api'
 
-const inputStyle = 'bg-gray-900 border border-gray-700 rounded p-2 text-gray-100 w-full'
-const types = ['dns', 'firewall', 'dhcp', 'wifi', 'system', 'unknown']
+const POLICY = '/api/config/retention/policy'
+const GiB = 1024 ** 3
+const types = [
+  ['dns', 'DNS'], ['firewall', 'Firewall'], ['dhcp', 'DHCP'],
+  ['wifi', 'Wi-Fi'], ['system', 'System'], ['unknown', 'Unknown type'],
+]
+const days = value => value == null ? 'Unavailable' : value + (value === 1 ? ' day' : ' days')
+
+function Period({ name, label, value, fallback, onChange, required }) {
+  return <label>{name}
+    <input aria-label={label} type="number" min="1" max="3650" required={required}
+      placeholder={required ? '' : fallback == null ? 'Inherit default' : 'Inherit ' + days(fallback)}
+      value={value ?? ''} onChange={e => onChange(e.target.value === '' ? null : Number(e.target.value))} />
+  </label>
+}
+
+function Summaries({ saving }) {
+  const [range, setRange] = useState({ start: '', end: '' })
+  const [summaries, setSummaries] = useState(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  function change(key, value) {
+    setRange({ ...range, [key]: value })
+    setError('')
+    setSummaries(null)
+  }
+  async function load(event) {
+    event.preventDefault()
+    if (loading || saving) return
+    setSummaries(null)
+    setError('')
+    const { start, end } = range
+    if (start && end) {
+      if (start > end) return setError('Choose an end date on or after the start date.')
+      if (Date.parse(end) - Date.parse(start) > 365 * 86400000) return setError('Choose at most 366 days including both dates.')
+    }
+    setLoading(true)
+    try {
+      const params = new URLSearchParams(Object.entries(range).filter(([, v]) => v))
+      setSummaries(await apiFetch(`/api/retention/summaries?${params}`))
+    } catch (e) { setError(e.message) }
+    finally { setLoading(false) }
+  }
+  return <div className="ops-panel ops-form">
+    <div>
+      <h3>Browse daily summaries</h3>
+      <p className="ops-note">Summaries cover expired events removed by cleanup. They do not include current raw records.
+        Choose up to 366 UTC days or leave both dates empty for the last 30 days.</p>
+    </div>
+    <form onSubmit={load} className="ops-dates">
+      {['start', 'end'].map(key => <label key={key}>{key === 'start' ? 'From' : 'Through'} (UTC)
+        <input type="date" aria-label={`Summary ${key} date`} disabled={loading} value={range[key]}
+          onChange={e => change(key, e.target.value)} />
+      </label>)}
+      <button type="submit" className="console-button" disabled={loading || saving}>{loading ? 'Loading…' : 'Load summaries'}</button>
+    </form>
+    {error && <p role="alert" className="ops-bad">{error}</p>}
+    {summaries && <>
+      <p role="status" className="ops-note">
+        {summaries.start && summaries.end && `${summaries.start} – ${summaries.end} UTC · `}
+        {summaries.summaries.length ? `${summaries.summaries.length} summary rows` : 'No archived-event summaries in this period.'}
+        {summaries.truncated && ' Results truncated. Choose a shorter period.'}
+      </p>
+      {summaries.summaries.length > 0 && <div className="overflow-x-auto">
+        <table className="w-full text-left" aria-label="Daily summaries">
+          <thead><tr>{['UTC day', 'Type', 'Action', 'Source', 'Rule', 'Events'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
+          <tbody>{summaries.summaries.map((row, i) => <tr key={i}>
+            <td>{row.day}</td><td>{row.event_source || row.log_type}</td><td>{row.rule_action || 'Unknown'}</td>
+            <td>{row.source}</td><td>{row.grouped_by_rule ? row.rule_name || 'Unknown' : 'All rules'}</td><td>{row.event_count}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
+    </>}
+  </div>
+}
 
 export default function RetentionPolicy() {
   const [policy, setPolicy] = useState(null)
-  const [inherited, setInherited] = useState({})
-  const [summaries, setSummaries] = useState(null)
+  const [saved, setSaved] = useState({})
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [range, setRange] = useState({ start: '', end: '' })
+  const [saving, setSaving] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+
   useEffect(() => {
     let alive = true
-    apiFetch('/api/config/retention/policy').then(data => { if (alive) { setPolicy(data.policy); setInherited(data) } }).catch(e => { if (alive) setError(e.message) })
+    apiFetch(POLICY).then(data => {
+      if (!alive) return
+      setPolicy(data.policy)
+      setSaved(data)
+    }).catch(e => { if (alive) setError(e.message) })
     return () => { alive = false }
-  }, [])
-  const edit = patch => { setPolicy(current => ({ ...current, ...patch })); setNotice('') }
-  const number = (key, title, { optional = false, min = 1, max = 3650 } = {}) => <label className="text-sm text-gray-300" key={key}>{title}
-    <input className={inputStyle} aria-label={title} type="number" min={min} max={max} value={policy[key] ?? ''} placeholder={optional ? 'Inherit default' : ''} onChange={e => edit({ [key]: e.target.value === '' ? (optional ? null : '') : Number(e.target.value) })} />
-  </label>
-  const loadSummaries = async () => {
-    setError(''); setBusy(true)
-    try { const params = new URLSearchParams(Object.entries(range).filter(([, v]) => v)); setSummaries(await apiFetch(`/api/retention/summaries?${params}`)) }
-    catch (e) { setError(e.message) } finally { setBusy(false) }
+  }, [attempt])
+
+  const edit = patch => {
+    setPolicy(current => ({ ...current, ...patch }))
+    setNotice('')
+    setError('')
   }
-  return <section className="space-y-4" aria-label="Retention and archives">
-    <h2 className="font-semibold text-lg text-gray-100">Retention and archives</h2>
-    <p className="text-sm text-gray-400">Overrides take effect at scheduled cleanup. Empty periods inherit the existing defaults. Archives and summaries are optional; enabling this does not immediately delete data.</p>
-    {error && <p role="alert" className="text-red-400">{error}</p>}
-    {notice && <p role="status" className="text-green-400">{notice}</p>}
-    {!policy && !error && <p>Loading policy…</p>}
-    {policy && <>
-      <p className="text-xs text-gray-400">Existing defaults: general {inherited.inherited_general_days} days; DNS {inherited.inherited_dns_days} days.</p>
-      <label className="flex gap-2"><input type="checkbox" checked={policy.enabled} onChange={e => edit({ enabled: e.target.checked })} />Enable retention overrides</label>
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        {number('security_days', 'Security events: days', { optional: true })}
-        {number('firewall_allow_days', 'Allowed firewall events: days', { optional: true })}
-        {types.map(type => <label key={type} className="text-sm text-gray-300">{type}: days
-          <input className={inputStyle} aria-label={`${type} retention days`} type="number" min="1" max="3650" placeholder="Inherit default" value={policy.type_days[type] ?? ''} onChange={e => {
-            const typeDays = { ...policy.type_days }; if (e.target.value === '') delete typeDays[type]; else typeDays[type] = Number(e.target.value); edit({ type_days: typeDays })
-          }} />
-        </label>)}
-      </div>
-      <p className="text-xs text-gray-400">IPS events use the security period, even when their action is allow. Their period must exceed any explicitly shortened allowed-firewall period.</p>
-      <div className="flex flex-wrap gap-5">
-        <label className="flex gap-2"><input type="checkbox" checked={policy.summaries_enabled} onChange={e => edit({ summaries_enabled: e.target.checked })} />Keep daily summaries</label>
-        <label className="flex gap-2"><input type="checkbox" checked={policy.summary_group_by_rule} onChange={e => edit({ summary_group_by_rule: e.target.checked })} />Group summaries by rule</label>
-        <label className="flex gap-2"><input type="checkbox" checked={policy.archives_enabled} onChange={e => edit({ archives_enabled: e.target.checked })} />Archive expired records before deletion</label>
-      </div>
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        {number('summary_retention_days', 'Summary retention: days')}
-        <label className="text-sm text-gray-300">Archive directory<input className={inputStyle} aria-label="Archive directory" value={policy.archive_directory} onChange={e => edit({ archive_directory: e.target.value })} /></label>
-        <label className="text-sm text-gray-300">Archive budget: GiB<input className={inputStyle} aria-label="Archive budget GiB" type="number" min="1" step="1" value={policy.archive_max_bytes / 1024 ** 3} onChange={e => edit({ archive_max_bytes: Math.round(Number(e.target.value) * 1024 ** 3) })} /></label>
-      </div>
-      <p className="text-xs text-amber-300">The archive directory must be a persistent private mount. If archiving fails or reaches its budget, affected cleanup stops; archive files are never automatically removed.</p>
-      <button className="rounded bg-blue-600 text-white px-4 py-2 disabled:opacity-50" disabled={busy} onClick={async () => {
-        setBusy(true); setError(''); setNotice('')
-        try { const data = await apiFetch('/api/config/retention/policy', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(policy) }); setPolicy(data.policy); setNotice('Policy saved. It will be used by scheduled cleanup.') }
-        catch (e) { setError(e.message) } finally { setBusy(false) }
-      }}>Save policy</button>
-    </>}
-    <div className="border-t border-gray-800 pt-4 space-y-3">
-      <p className="text-sm text-gray-400">Daily summaries cover expired events removed by cleanup, using UTC days. They do not include current raw records.</p>
-      <div className="flex flex-wrap gap-2">
-        <input className={inputStyle + ' max-w-48'} type="date" aria-label="Summary start date" value={range.start} onChange={e => setRange({ ...range, start: e.target.value })} />
-        <input className={inputStyle + ' max-w-48'} type="date" aria-label="Summary end date" value={range.end} onChange={e => setRange({ ...range, end: e.target.value })} />
-        <button className="border border-gray-700 rounded px-3" disabled={busy} onClick={loadSummaries}>Load summaries</button>
-      </div>
-      {summaries && <div className="overflow-x-auto"><table className="text-sm w-full text-left">
-        <thead><tr>{['UTC day', 'Type', 'Action', 'Source', 'Rule', 'Events'].map(label => <th className="p-2 border-b border-gray-700" key={label}>{label}</th>)}</tr></thead>
-        <tbody>{summaries.summaries.map((row, i) => <tr key={i} className="border-b border-gray-800">
-          <td className="p-2">{row.day}</td><td className="p-2">{row.event_source || row.log_type}</td><td className="p-2">{row.rule_action || 'Unknown'}</td><td className="p-2">{row.source}</td><td className="p-2">{row.grouped_by_rule ? row.rule_name || 'Unknown' : 'All rules'}</td><td className="p-2">{row.event_count}</td>
-        </tr>)}</tbody>
-      </table>{summaries.summaries.length === 0 && <p className="text-gray-400">No archived-event summaries in this period.</p>}{summaries.truncated && <p>Results truncated; choose a shorter period.</p>}</div>}
+  const check = (key, label) => <label className="ops-check">
+    <input type="checkbox" checked={!!policy[key]} onChange={e => edit({ [key]: e.target.checked })} />{label}
+  </label>
+  const { inherited_general_days: general, inherited_dns_days: dns } = saved
+  const security = policy?.security_days ?? general
+  const conflict = policy?.enabled && security != null && policy.firewall_allow_days != null
+    && security <= policy.firewall_allow_days
+
+  async function save(event) {
+    if (saving || !event.currentTarget.form.reportValidity()) return
+    setSaving(true)
+    setError('')
+    setNotice('')
+    try {
+      const data = await apiFetch(POLICY, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(policy),
+      })
+      setSaved(data)
+      setPolicy(data.policy)
+      setNotice(data.policy.enabled ? 'Policy saved. It will be used by scheduled cleanup.' : 'Policy saved. Cleanup will use the default periods.')
+    } catch (e) { setError(e.message) }
+    finally { setSaving(false) }
+  }
+
+  return <section className="ops-screen" aria-label="Retention and archives">
+    <div>
+      <h2>Retention and archives</h2>
+      <p className="ops-note">Saving does not immediately delete data. Shorter periods can remove older events at the next scheduled cleanup.</p>
     </div>
+    {!policy && (!error ? <p role="status">Loading policy…</p> : <div className="ops-split">
+      <p role="alert" className="ops-bad">{error}</p>
+      <button type="button" className="console-button" onClick={() => { setError(''); setAttempt(attempt + 1) }}>Retry</button>
+    </div>)}
+    {policy && <form className="ops-form" onSubmit={event => event.preventDefault()}>
+      <fieldset className="ops-form" disabled={saving}>
+        <div className="ops-panel ops-form">
+          <div className="ops-split">
+            <h3>Event retention in days</h3>
+            {check('enabled', 'Enable retention overrides')}
+          </div>
+          <p className="ops-note">
+            Defaults · General {days(general)} · DNS {days(dns)}. Leave a field empty to inherit its period.
+            {!policy.enabled && ' Overrides, archiving and summary collection are inactive until enabled.'}
+          </p>
+          <div className="ops-periods">
+            <Period name="Security events" label="Security events: days" value={policy.security_days}
+              fallback={general} onChange={value => edit({ security_days: value })} />
+            <Period name="Allowed firewall events" label="Allowed firewall events: days" value={policy.firewall_allow_days}
+              fallback={policy.type_days.firewall ?? general} onChange={value => edit({ firewall_allow_days: value })} />
+            {types.map(([key, name]) => <Period key={key} name={name} label={`${key} retention days`} value={policy.type_days[key]}
+              fallback={key === 'dns' ? dns : general} onChange={value => {
+                const next = { ...policy.type_days }
+                if (value == null) delete next[key]
+                else next[key] = value
+                edit({ type_days: next })
+              }} />)}
+          </div>
+          <p className={conflict ? 'ops-alert' : 'ops-note'}>
+            IPS events always use the security period. It must exceed any explicit period for allowed firewall events.
+            {conflict && ` Increase security retention above ${days(policy.firewall_allow_days)} or shorten the allowed period.`}
+          </p>
+        </div>
+        <div className="ops-duo">
+          <div className="ops-panel ops-form">
+            <h3>Daily summaries</h3>
+            {check('summaries_enabled', 'Keep daily summaries')}
+            {check('summary_group_by_rule', 'Group summaries by rule')}
+            <Period name="Summary retention (days)" label="Summary retention: days" value={policy.summary_retention_days}
+              required onChange={value => edit({ summary_retention_days: value })} />
+          </div>
+          <div className="ops-panel ops-form">
+            <h3>Private archive</h3>
+            {check('archives_enabled', 'Archive expired records before deletion')}
+            <div className="ops-archive">
+              <label>Archive directory<input required value={policy.archive_directory}
+                onChange={e => edit({ archive_directory: e.target.value })} /></label>
+              <label>Archive budget (GiB)<input aria-label="Archive budget GiB" type="number" required
+                min={1024 / GiB} max={1024 ** 2} step="any" value={policy.archive_max_bytes == null ? '' : policy.archive_max_bytes / GiB}
+                onChange={e => edit({ archive_max_bytes: e.target.value === '' ? null : Math.round(Number(e.target.value) * GiB) })} /></label>
+            </div>
+            <p className="ops-note">Use a persistent private mount. A failed or full archive stops affected cleanup.
+              Remove archive files manually when appropriate.</p>
+          </div>
+        </div>
+      </fieldset>
+      <div className="ops-actions">
+        <button type="button" className="console-button primary" disabled={saving} onClick={save}>{saving ? 'Saving…' : 'Save policy'}</button>
+        {policy !== saved.policy && <button type="button" className="console-button" disabled={saving}
+          onClick={() => { setPolicy(saved.policy); setError(''); setNotice('') }}>Discard edits</button>}
+        {error && <p role="alert" className="ops-bad">{error}</p>}
+        {notice && <p role="status" className="ops-good">{notice}</p>}
+      </div>
+    </form>}
+    <Summaries saving={saving} />
   </section>
 }

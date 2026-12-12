@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, Search, SlidersHorizontal, X } from 'lucide-react'
 import { fetchServices, fetchInterfaces, fetchProtocols } from '../api'
 import { filterVisibleRanges } from '../utils'
 import DateRangePicker from './DateRangePicker'
 import { readPreference, writePreference } from '../lib/preferences'
+import { FILTER_FIELDS, readFilterRules } from '../lib/fieldFilterRules'
 
 const TIME_RANGES = ['1h', '6h', '24h', '7d', '30d', '60d', '90d', '180d', '365d']
 const TYPE = { firewall: 'Firewall', dns: 'DNS', dhcp: 'DHCP', wifi: 'Wi-Fi', system: 'System' }
@@ -17,6 +18,37 @@ const LABELS = {
 }
 const LOADERS = { interface: fetchInterfaces, protocol: fetchProtocols, service: fetchServices }
 const PREF = 'unifi-log-insight:log-filter-panel-open'
+const NAMES = {
+  log_type: { ...TYPE, ids: 'IDS' },
+  rule_action: ACTION,
+  direction: { ...DIRECTION, vpn: 'VPN' },
+  security_event: { ips: 'IPS', unparsed_cef: 'Unparsed CEF' },
+}
+const NEGATABLE = new Set(['src_ip', 'dst_ip', 'src_port', 'dst_port', 'rule_action', 'rule_name', 'country', 'service', 'asn', 'protocol'])
+const CONDITIONS = { ...Object.fromEntries(FILTER_FIELDS), hostname_exact: 'Exact hostname',
+  rule_name_exact: 'Exact rule', rule_desc_exact: 'Exact description' }
+
+function displayValue(field, text) {
+  if (!Object.hasOwn(NAMES, field)) return text
+  return text.split(',').map(part => {
+    const key = part.trim()
+    return Object.hasOwn(NAMES[field], key) ? NAMES[field][key] : key
+  }).join(', ')
+}
+
+function filterLabel(field, value) {
+  if (value === true) return LABELS[field]
+  const text = String(value)
+  const exclude = NEGATABLE.has(field) && text.startsWith('!')
+  return LABELS[field] + (exclude ? ' excludes ' : ' · ') + displayValue(field, exclude ? text.slice(1) : text)
+}
+
+function conditionLabel({ field, operator, value }) {
+  const name = CONDITIONS[field] || field
+  if (operator === 'missing') return name + ' is missing'
+  if (operator === 'present') return name + ' has a value'
+  return name + (operator === 'exclude' ? ' excludes ' : ' includes ') + displayValue(field, value)
+}
 
 function ChoiceGroup({ field, choices, value, disabled, update, children }) {
   const selected = value ? value.split(',') : []
@@ -106,7 +138,16 @@ function MultiSelect({ field, value, update, prefetched }) {
   </div>
 }
 
-export default function FilterBar({ filters, onChange, maxFilterDays, prefetchedInterfaces, hiddenLogTypes }) {
+export default function FilterBar({ filters, onChange, maxFilterDays, prefetchedInterfaces, hiddenLogTypes, focusSearch, onSearchFocused }) {
+  const ipInput = useRef(null)
+  const searchInput = useRef(null)
+  useEffect(() => {
+    if (!focusSearch) return
+    const input = focusSearch.field === 'ip' ? ipInput.current : searchInput.current
+    input?.focus()
+    input?.select()
+    onSearchFocused?.()
+  }, [focusSearch, onSearchFocused])
   const [expanded, setExpanded] = useState(() => readPreference(PREF, false, value => typeof value === 'boolean'))
   useEffect(() => { writePreference(PREF, expanded) }, [expanded])
   const visibleRanges = filterVisibleRanges(TIME_RANGES, maxFilterDays)
@@ -149,6 +190,7 @@ export default function FilterBar({ filters, onChange, maxFilterDays, prefetched
       <label>
         {quick ? <Search size={15} aria-hidden="true" /> : label}
         <input type="text" className="log-input" aria-label={label} placeholder={placeholder}
+          ref={key === 'ip' ? ipInput : key === 'search' ? searchInput : undefined}
           value={value} title={title} autoComplete="off" spellCheck="false" maxLength={4096}
           onChange={e => setDraft({ base: filters, values: { ...pending, [key]: e.target.value || null } })}
           onBlur={event => {
@@ -165,6 +207,7 @@ export default function FilterBar({ filters, onChange, maxFilterDays, prefetched
     </div>
   }
   const active = Object.entries(LABELS).filter(([key]) => filters[key] != null && filters[key] !== '' && filters[key] !== false)
+  const conditions = readFilterRules(filters.filter_rules)
   const changed = active.length || filters.ip || filters.search || filters.time_range !== '24h' || (filters.filter_rules && filters.filter_rules !== '[]')
   const reset = () => {
     setDraft(null)
@@ -191,9 +234,16 @@ export default function FilterBar({ filters, onChange, maxFilterDays, prefetched
       <ChevronDown size={13} aria-hidden="true" />
     </button>
     {Boolean(changed) && <div className="log-tags">
-      {active.map(([key, label]) => {
-        const text = label + (filters[key] === true ? '' : ' · ' + filters[key])
+      {active.map(([key]) => {
+        const text = filterLabel(key, filters[key])
         return <button type="button" key={key} title={text} aria-label={'Remove ' + text} onClick={() => commit({ [key]: null })}>
+          <span className="truncate">{text}</span><X size={12} aria-hidden="true" />
+        </button>
+      })}
+      {conditions.map((rule, index) => {
+        const text = conditionLabel(rule)
+        return <button type="button" key={index} title={text} aria-label={'Remove ' + text}
+          onClick={() => commit({ filter_rules: conditions.length === 1 ? null : JSON.stringify(conditions.filter((_, i) => i !== index)) })}>
           <span className="truncate">{text}</span><X size={12} aria-hidden="true" />
         </button>
       })}

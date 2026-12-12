@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import FlowView from '../components/FlowView'
 import { createSavedView, fetchFlowGraph, fetchHostDetail, fetchIPPairs, fetchSavedViews, fetchZoneMatrix } from '../api'
+import { clearResultCache } from '../lib/sessionCache'
 import { TR_KEY } from '../utils'
 
 vi.mock('../api', async original => ({
@@ -91,6 +92,7 @@ describe('Flow conditions across panels and saved views', () => {
     expect(saved).toMatchObject({ topN: 22, activeActions: ['block'], hostIp: '203.0.113.20', filter_rules: rules })
     expect(saved).not.toHaveProperty('expandedRow')
     first.unmount()
+    clearResultCache()
     sessionStorage.clear()
     vi.clearAllMocks()
     render(<FlowView />)

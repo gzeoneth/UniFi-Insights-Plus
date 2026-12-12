@@ -7,14 +7,15 @@ Route handlers live in the `routes/` package; shared state in `deps.py`.
 
 import logging
 import os
-import re
 from pathlib import Path
 from urllib.parse import unquote
 
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from ui_assets import UIAssets
+from http_policy import AccessLogFilter, PRIVATE_HEADERS, ResponsePolicy
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response as StarletteResponse
@@ -42,7 +43,6 @@ from routes.auth import (
     router as auth_router, require_auth,
     get_forwarded_proto, get_real_client_ip, _auth_enabled,
     AUTH_SESSION_PATHS, PUBLIC_PATHS, PUBLIC_PREFIXES,
-    log_proxy_token,
 )
 from routes.tokens import router as tokens_router
 
@@ -263,28 +263,31 @@ class AuthMiddleware(BaseHTTPMiddleware):
 app.add_middleware(AuthMiddleware)
 app.add_middleware(DualCORSMiddleware)
 app.add_middleware(APIWorkMiddleware)
+app.add_middleware(ResponsePolicy)
 
 
-# ── Uvicorn access log filter ────────────────────────────────────────────────
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request, exc):
+    """Keep field-level feedback without echoing request bodies or context."""
+    detail = [{key: error[key] for key in ('type', 'loc', 'msg') if key in error}
+              for error in exc.errors()]
+    return JSONResponse(status_code=422, content={'detail': detail})
 
-class _QuietAccessFilter(logging.Filter):
-    """Suppress high-frequency polling endpoints from uvicorn access logs.
 
-    /api/health (polled every 15s) and /api/logs (polled on page load)
-    are only shown at DEBUG level. All other endpoints remain visible at INFO.
-    """
-    _QUIET_RE = re.compile(r'"GET /api/(health|logs)[\s?]')
-
-    def filter(self, record):
-        if self._QUIET_RE.search(record.getMessage()):
-            return logging.getLogger().getEffectiveLevel() <= logging.DEBUG
-        return True
+@app.exception_handler(Exception)
+async def _server_error(request, exc):
+    # Starlette handles uncaught exceptions outside user middleware.
+    return JSONResponse(status_code=500, headers=PRIVATE_HEADERS,
+                        content={'detail': 'Internal server error'})
 
 
 @app.on_event("startup")
 def _configure_access_logging():
-    logging.getLogger("uvicorn.access").addFilter(_QuietAccessFilter())
-    log_proxy_token()
+    access = logging.getLogger('uvicorn.access')
+    for old in tuple(access.filters):
+        if isinstance(old, AccessLogFilter):
+            access.removeFilter(old)
+    access.addFilter(AccessLogFilter(app.routes))
 
 
 # ── Route Registration ───────────────────────────────────────────────────────

@@ -11,6 +11,8 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
   const [range, setRange] = useState({ from: undefined, to: undefined })
   const [startTime, setStartTime] = useState('00:00')
   const [endTime, setEndTime] = useState('23:59')
+  const [throughNow, setThroughNow] = useState(false)
+  const openEnded = Boolean(isActive && timeFrom && !timeTo)
   const dialogRef = useRef(null)
   const returnFocusRef = useRef(null)
 
@@ -50,13 +52,14 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
   // would reset the user's in-progress selection on every parent re-render.
   useEffect(() => {
     if (!open) return
+    setThroughNow(openEnded)
     if (isActive && timeFrom) {
       const from = new Date(timeFrom)
       const to = timeTo ? new Date(timeTo) : new Date()
       if (!isNaN(from.getTime()) && !isNaN(to.getTime())) {
         setRange({ from, to })
         setStartTime(localTime(from))
-        setEndTime(timeTo ? localTime(to) : '23:59')
+        setEndTime(localTime(to))
         return
       } else {
         setRange({ from: undefined, to: undefined })
@@ -84,6 +87,15 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
     if (!range.from || !startTime || !endTime) return
     const effectiveTo = range.to || range.from
     const from = combineDateAndTime(range.from, startTime)
+    if (throughNow) {
+      // Dashboard cutoffs can include microseconds. Re-applying an unchanged
+      // minute must preserve the exact lower bound and leave the end open.
+      const unchanged = Math.floor(Date.parse(timeFrom) / 60000) === Math.floor(from.getTime() / 60000)
+      const start = earliestDate && from < earliestDate ? earliestDate : from
+      onApply({ time_from: unchanged ? timeFrom : start.toISOString(), time_to: null })
+      closePopup()
+      return
+    }
     const to = combineDateAndTime(effectiveTo, endTime)
     const [first, last] = from > to ? [to, from] : [from, to]
     // The server uses an inclusive upper bound. Include the entire selected
@@ -103,10 +115,13 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
   const formatLabel = () => {
     if (!isActive || !timeFrom) return null
     const from = new Date(timeFrom)
-    const to = timeTo ? new Date(timeTo) : new Date()
-    if (isNaN(from.getTime()) || isNaN(to.getTime())) return null
+    if (isNaN(from.getTime())) return null
     const fmt = (d) => d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
     const fmtTime = (d) => d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    if (!timeTo) return `Since ${fmt(from)} ${fmtTime(from)}`
+    const to = new Date(timeTo)
+    if (isNaN(to.getTime())) return null
+    if (from.toDateString() === to.toDateString()) return `${fmt(from)} ${fmtTime(from)} → ${fmtTime(to)}`
     return `${fmt(from)} ${fmtTime(from)} → ${fmt(to)} ${fmtTime(to)}`
   }
 
@@ -127,7 +142,7 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
         <CalendarDays size={16} aria-hidden="true" />
       </button>
       {isActive && label && (
-        <span className="ml-1 text-xs date-range-label">{label}</span>
+        <span className="ml-1 text-xs date-range-label" title={timeTo ? timeFrom + ' → ' + timeTo : timeFrom}>{label}</span>
       )}
       {open && createPortal(
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
@@ -146,9 +161,9 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
             </div>
             <Suspense fallback={<div role="status" className="p-8 text-sm">Loading calendar…</div>}>
             <DayPicker
-              mode="range"
-              selected={range}
-              onSelect={(val) => setRange(val || { from: undefined, to: undefined })}
+              mode={throughNow ? 'single' : 'range'}
+              selected={throughNow ? range.from : range}
+              onSelect={val => setRange(throughNow ? { from: val } : val || { from: undefined, to: undefined })}
               disabled={[{ after: new Date() }, ...(earliestDate ? [{ before: earliestDate }] : [])]}
               endMonth={new Date()}
               startMonth={earliestDate}
@@ -168,10 +183,16 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
               <input
                 id="drp-end-time"
                 type="time"
+                disabled={throughNow}
                 value={endTime}
                 onChange={(e) => setEndTime(e.target.value)}
                 className="bg-black border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
               />
+              {openEnded && <label className="flex items-center gap-1 text-xs">
+                <input type="checkbox" className="ui-checkbox" checked={throughNow}
+                  onChange={event => setThroughNow(event.target.checked)} />
+                Through now
+              </label>}
             </div>
             <div className="flex gap-2 mt-2">
               <button

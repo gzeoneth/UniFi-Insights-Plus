@@ -184,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
     status = 200
 
     def do_GET(self):
-        assert self.path == '/api/health'
+        assert self.path == '/api/health?summary=true'
         self.send_response(self.status)
         self.end_headers()
         self.wfile.write(b'{}')

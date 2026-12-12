@@ -78,3 +78,16 @@ Restore both old files to roll back, provided that certificate is still valid an
 ## References
 
 [Uvicorn's TLS options](https://uvicorn.dev/settings/#https) and [cryptography's X.509 tutorial](https://cryptography.io/en/stable/x509/tutorial/) document the libraries used here.
+
+
+## Proxy setup in .17
+
+For a first reverse-proxy setup, use the interactive console on your Docker host. With the fork Compose file, run the following in a private terminal.
+
+```sh
+docker compose -f compose.gzeon.yml exec insights /app/venv/bin/python -m proxy_trust
+```
+
+Configure your proxy to replace the trust header with the value displayed. Keep it out of access logs, shell history, screenshots and shared configuration. Preserve the existing application secret on upgrade. Verify that Settings → Security recognizes the HTTPS connection before enabling login. Native HTTPS works directly without this step.
+
+The public sign-in status response no longer returns the header value. Signed-in administrators on a verified HTTPS connection can explicitly reveal it in Security. The console hides it within 45 seconds or when the page is hidden. A copied value remains on the system clipboard.

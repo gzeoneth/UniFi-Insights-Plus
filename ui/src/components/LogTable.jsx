@@ -1,5 +1,6 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, ArrowRightLeft, ChevronRight, EyeOff, Inbox, MoveRight, ShieldCheck, Undo2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowRightLeft, ChevronRight, EyeOff, Inbox, MoveRight, Pin, ShieldCheck, Undo2 } from 'lucide-react'
+import { MAX_PINS, PinButton, sameEvent } from './EventPins'
 import { ruleExclusionGroup } from './ExclusionProfiles'
 import {
   formatTime, formatDateShort, FlagIcon, countryName, getInterfaceName, formatServiceName, resolveIpSublines,
@@ -42,8 +43,9 @@ function useRowWindow(scrollRef, count) {
   return windowed && scrollRef ? { ...range, end: Math.min(count, range.end) } : { start: 0, end: count, height: 0 }
 }
 
-function columns(hidden) {
+function columns(hidden, canPin) {
   return [
+    canPin && ['pin', 'Pin to compare'],
     ['time', 'Time'], ['event', 'Event'], ['source', 'Source'], ['direction', 'Direction'], ['destination', 'Destination'],
     ['service', hidden.has('proto') ? 'Service' : 'Service / Proto'], ['network', 'Network'],
     !hidden.has('rule') && ['rule', 'Rule / Info'],
@@ -52,7 +54,7 @@ function columns(hidden) {
   ].filter(Boolean)
 }
 
-const LogRow = memo(function LogRow({ log, index, isExpanded, onToggle, hidden, uiSettings, onHideAllow }) {
+const LogRow = memo(function LogRow({ log, index, isExpanded, onToggle, hidden, uiSettings, onHideAllow, onPin, pinned, full }) {
   const firewall = log.log_type === 'firewall'
   const action = log.rule_action || log.dhcp_event || log.wifi_event || (firewall ? 'unknown' : '')
   const type = log.event_source === 'unifi_ips' ? 'UniFi IPS' : TYPE[log.log_type] || log.log_type
@@ -69,7 +71,10 @@ const LogRow = memo(function LogRow({ log, index, isExpanded, onToggle, hidden, 
   const networkIn = log.interface_in ? getInterfaceName(log.interface_in) : log.interface_out ? 'Gateway' : '—'
   const networkOut = log.interface_out ? getInterfaceName(log.interface_out) : null
   return <tr className={'log-row' + (highlight ? ' log-blocked' : '')} aria-rowindex={index + 2}
-    data-active={isExpanded} onClick={() => onToggle(log.id)}>
+    data-active={isExpanded} data-pinned={pinned} onClick={() => onToggle(log.id)}>
+    {onPin && <td className="log-pin-cell" onClick={e => e.stopPropagation()}>
+      <PinButton event={log} pinned={pinned} full={full} onToggle={onPin} rowIndex={index} />
+    </td>}
     <td className="log-time">
       <button type="button" data-index={index} aria-label={'View event ' + log.id} aria-haspopup="dialog" aria-expanded={isExpanded}>
         <ChevronRight size={14} aria-hidden="true" />
@@ -124,10 +129,10 @@ const LogRow = memo(function LogRow({ log, index, isExpanded, onToggle, hidden, 
   </tr>
 })
 
-function LogTable({ logs, loading, failed, expandedId, onToggleExpand, hiddenColumns = EMPTY, uiSettings, onHideAllow, scrollRef, onSort, sort, order }) {
+function LogTable({ logs, loading, failed, expandedId, onToggleExpand, hiddenColumns = EMPTY, uiSettings, onHideAllow, scrollRef, onSort, sort, order, pins = [], onPin }) {
   const hidden = useMemo(() => uiSettings?.ui_ip_subline === 'asn_or_abuse'
     ? new Set([...hiddenColumns, 'asn']) : hiddenColumns, [hiddenColumns, uiSettings?.ui_ip_subline])
-  const cols = columns(hidden)
+  const cols = columns(hidden, onPin)
   const tableRef = useRef(null)
   const { start, end, height } = useRowWindow(scrollRef, logs.length)
   const pad = size => size > 0 ? <tr aria-hidden="true"><td colSpan={cols.length} style={{ height: size * height }} /></tr> : null
@@ -136,13 +141,18 @@ function LogTable({ logs, loading, failed, expandedId, onToggleExpand, hiddenCol
   // off-screen row part of the DOM.
   const onKeyDown = event => {
     if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
-    const index = Number(event.target.dataset.index)
+    const pinColumn = event.target.dataset.pinIndex != null
+    const index = Number(pinColumn ? event.target.dataset.pinIndex : event.target.dataset.index)
     if (!Number.isInteger(index)) return
     const target = event.key === 'Home' ? 0 : event.key === 'End' ? logs.length - 1
       : index + (event.key === 'ArrowUp' ? -1 : 1)
     if (target < 0 || target >= logs.length) return
     event.preventDefault()
-    const focusRow = () => tableRef.current?.querySelector('[data-index="' + target + '"]')?.focus()
+    const focusRow = () => {
+      const pin = pinColumn && tableRef.current?.querySelector('[data-pin-index="' + target + '"]:enabled')
+      const button = pin || tableRef.current?.querySelector('[data-index="' + target + '"]')
+      button?.focus()
+    }
     if (target < start || target >= end) {
       scrollRef.current.scrollTop = target * height
       requestAnimationFrame(() => requestAnimationFrame(focusRow))
@@ -163,7 +173,7 @@ function LogTable({ logs, loading, failed, expandedId, onToggleExpand, hiddenCol
     <thead><tr aria-rowindex="1">
       {cols.map(([key, label]) => <th key={key} scope="col" aria-label={label} className={'log-' + key}
         aria-sort={key === 'time' && sort === 'timestamp' ? (order === 'asc' ? 'ascending' : 'descending') : undefined}>
-        {key === 'time' && onSort ? <button type="button" onClick={onSort} title="Reverse chronological order">
+        {key === 'pin' ? <Pin size={13} aria-hidden="true" /> : key === 'time' && onSort ? <button type="button" onClick={onSort} title="Reverse chronological order">
           Time {order === 'asc' ? <ArrowUp size={13} aria-hidden="true" /> : <ArrowDown size={13} aria-hidden="true" />}
         </button> : key === 'direction' ? <span className="sr-only">{label}</span> : label}
       </th>)}
@@ -172,7 +182,8 @@ function LogTable({ logs, loading, failed, expandedId, onToggleExpand, hiddenCol
       {pad(start)}
       {logs.slice(start, end).map((log, offset) => <LogRow key={log.id} log={log} index={start + offset}
         isExpanded={expandedId === log.id} onHideAllow={onHideAllow} onToggle={onToggleExpand}
-        hidden={hidden} uiSettings={uiSettings} />)}
+        hidden={hidden} uiSettings={uiSettings} onPin={onPin} full={pins.length >= MAX_PINS}
+        pinned={pins.some(pin => sameEvent(pin, log))} />)}
       {pad(logs.length - end)}
     </tbody>
   </table>

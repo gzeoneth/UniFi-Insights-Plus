@@ -1,4 +1,4 @@
-// Preserve the aggregate scope when opening its underlying firewall records.
+// Preserve the aggregate scope when opening its underlying events.
 // Directional interfaces use advanced conditions because Log Stream's legacy
 // interface parameter matches either side.
 export function flowDrillScope(drill) {
@@ -21,13 +21,22 @@ export function flowDrillScope(drill) {
   } catch { /* Preserve malformed input for server validation. */ }
   return {
     filter_rules: filterRules,
+    ip: drill.ip || null,
     src_ip: drill.src_ip || null,
+    src_port: drill.src_port?.toString() || null,
+    rule_name: drill.rule_name || null,
+    country: drill.country || null,
+    asn: drill.asn || null,
+    interface: drill.interface || null,
+    search: drill.search || null,
+    vpn_only: drill.vpn_only || null,
+    threat_min: drill.threat_min ?? null,
     dst_ip: drill.dst_ip || null,
     dst_port: drill.dst_port?.toString() || null,
     service: drill.service || null,
     protocol: drill.protocol || null,
     rule_action: drill.rule_action || null,
     direction: drill.direction || null,
-    log_type: drill.log_type === null ? null : 'firewall',
+    log_type: drill.log_type === undefined ? 'firewall' : drill.log_type,
   }
 }

@@ -12,6 +12,8 @@ import hmac
 
 import pytest
 
+import proxy_trust
+
 
 def _derive_proxy_token(secret: str) -> str:
     """Replicate the derivation logic from routes/auth.py."""
@@ -38,10 +40,30 @@ class TestProxyTokenDerivation:
         token = _derive_proxy_token('any-secret')
         assert len(token) == 64  # SHA-256 hex digest
 
-    def test_empty_secret_still_produces_token(self):
-        """Even with empty secret, derivation must not crash."""
-        token = _derive_proxy_token('')
-        assert len(token) == 64
+    @pytest.mark.parametrize('secret_name', ['SECRET_KEY', 'POSTGRES_PASSWORD', 'DB_PASSWORD'])
+    def test_operator_setup_uses_existing_key_order(self, secret_name, monkeypatch, capsys):
+        for name in ('SECRET_KEY', 'POSTGRES_PASSWORD', 'DB_PASSWORD'):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(secret_name, 'example')
+        assert proxy_trust.derive_proxy_token() == _derive_proxy_token('example')
+        monkeypatch.setattr(proxy_trust.sys.stdout, 'isatty', lambda: True)
+        proxy_trust.main()
+        assert capsys.readouterr().out == f"X-ULI-Proxy-Auth: {_derive_proxy_token('example')}\n"
+
+    def test_no_secret_disables_proxy_trust(self, monkeypatch):
+        for name in ('SECRET_KEY', 'POSTGRES_PASSWORD', 'DB_PASSWORD'):
+            monkeypatch.delenv(name, raising=False)
+        assert proxy_trust.derive_proxy_token() is None
+        monkeypatch.setattr(proxy_trust.sys.stdout, 'isatty', lambda: True)
+        with pytest.raises(SystemExit, match='Configure'):
+            proxy_trust.main()
+
+    def test_operator_output_requires_terminal(self, monkeypatch, capsys):
+        monkeypatch.setenv('SECRET_KEY', 'example')
+        monkeypatch.setattr(proxy_trust.sys.stdout, 'isatty', lambda: False)
+        with pytest.raises(SystemExit, match='interactive'):
+            proxy_trust.main()
+        assert capsys.readouterr().out == ''
 
 
 class TestProxyHeaderTrust:

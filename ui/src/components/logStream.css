@@ -45,6 +45,7 @@
   background: color-mix(in srgb, currentColor 9%, transparent);
 }
 .log-live[aria-pressed=true] { color: var(--log-good); }
+.log-stream .log-live:disabled { opacity: 1; color: var(--muted); cursor: default; }
 .log-live i, .log-reputation i {
   display: inline-block;
   width: 6px;
@@ -75,7 +76,7 @@
 }
 .log-stream :disabled { cursor: not-allowed; opacity: .45; }
 .log-primary { background: #2064d8; border-color: #2064d8; color: white; }
-.log-primary:hover { background: #1955bc; }
+.log-primary:enabled:hover { background: #1955bc; }
 .log-columns {
   position: absolute;
   z-index: 35;
@@ -188,8 +189,10 @@
 #log-condition-editor select { max-width: 100%; }
 #log-condition-editor button, .log-view-editor button { font-size: 12px; border-radius: 6px; }
 .log-drill, .log-alert { padding: 6px 10px; color: var(--accent); background: var(--accent-soft); border-radius: 6px; }
-.log-drill span { overflow-wrap: anywhere; }
-.log-drill button, .log-alert button { margin-left: auto; }
+.log-drill button { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.log-drill button:hover { text-decoration: underline; }
+.log-drill span { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.log-drill button:last-child, .log-alert button { margin-left: auto; }
 .log-alert { flex: none; margin: 8px 12px; overflow-wrap: anywhere; color: var(--log-bad); background: color-mix(in srgb, var(--log-bad) 8%, transparent); }
 
 .log-scroller {
@@ -210,7 +213,29 @@
 .log-table thead { position: sticky; top: 0; z-index: 2; background: var(--surface-muted); }
 .log-table th { color: var(--muted); font-weight: 600; font-size: 12px; height: 36px; white-space: nowrap; }
 .log-table th, .log-row td { padding-inline: 8px; border-bottom: 1px solid var(--line); }
-.log-table th.log-time { width: 103px; padding-left: 28px; }
+.log-table th.log-pin { width: 35px; padding: 0; }
+.log-table th.log-pin svg { margin: auto; }
+.log-row td.log-pin-cell { text-align: center; padding: 0; }
+.log-pin-button {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  color: var(--muted);
+  border-radius: 6px;
+  vertical-align: middle;
+}
+.log-pin-button:enabled:hover, .log-stream button[data-pinned=true] { color: var(--accent); background: var(--accent-soft); }
+.log-row[data-pinned=true] { box-shadow: inset 2px 0 var(--accent); }
+.log-pin-tray, .log-pin-item, .log-pin-list { display: flex; align-items: center; gap: 8px; }
+.log-pin-tray { padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.log-pin-count { color: var(--ink); font-weight: 500; white-space: nowrap; }
+.log-pin-list { gap: 6px; min-width: 0; flex-wrap: wrap; }
+.log-pin-item { flex: none; color: var(--accent); background: var(--accent-soft); padding: 5px 7px; border-radius: 6px; gap: 5px; }
+.log-pin-item:hover { box-shadow: inset 0 0 0 1px var(--accent); }
+.log-pin-clear { margin-left: auto; white-space: nowrap; padding: 6px 4px; }
+.log-pin-clear:hover { color: var(--accent); }
+.log-table th.log-time { width: 97px; padding-left: 28px; }
 .log-table th.log-event { width: 95px; }
 .log-table th.log-direction { width: 24px; }
 .log-table th.log-source, .log-table th.log-destination { width: 15%; }
@@ -273,7 +298,7 @@
 .log-dialog::backdrop { background: #050b1690; }
 .log-dialog header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .log-dialog h2 { font-size: 17px; font-weight: 600; }
-.log-dialog header p { margin-top: 2px; font-size: 12px; color: var(--muted); }
+.log-dialog header p { margin-top: 2px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .log-dialog-content { max-height: calc(90dvh - 96px); overflow-y: auto; overscroll-behavior: contain; }
 .log-detail { padding: 18px; overflow-wrap: anywhere; }
 .log-detail .grid > div { min-width: 0; }
@@ -292,6 +317,7 @@
   .log-row td, .log-table th { padding-inline: 5px; }
 }
 @media (max-width: 960px) {
+  .log-pin-note { display: none; }
   .log-scroller { --log-row-height: 106px; scroll-padding-top: 0; }
   .log-table, .log-table tbody, .log-table tbody > tr[aria-hidden], .log-table tbody > tr[aria-hidden] td { display: block; }
   .log-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -307,6 +333,11 @@
     align-items: center;
   }
   .log-row td { padding: 0; border: none; }
+  .log-row:has(.log-pin-cell) {
+    grid-template-columns: minmax(0, 1fr) 22px minmax(0, 1fr) 32px;
+    grid-template-areas: 'time time event pin' 'source dir dest dest' 'rule rule service service';
+  }
+  .log-row td.log-pin-cell { grid-area: pin; overflow: visible; justify-self: end; }
   .log-row .log-time { grid-area: time; }
   .log-row .log-event { grid-area: event; text-align: right; }
   .log-risk-compact { display: inline; color: var(--log-bad); margin-right: 8px; font-size: 12px; }
@@ -327,6 +358,15 @@
 }
 @media (max-width: 700px) {
   .log-stream { padding: 10px 8px; gap: 10px; }
+  .log-pin-tray { padding: 6px 8px; gap: 5px; flex-wrap: wrap; }
+  .log-pin-list { flex-basis: 100%; flex-wrap: wrap; gap: 4px; }
+  .log-pin-count { font-size: 11px; }
+  .log-pin-tray .log-tool { height: 30px; }
+  .log-pin-tray .log-pin-note { display: inline; flex: 1; font-size: 11px; }
+  .log-pin-item { padding: 5px; gap: 3px; font-size: 11px; }
+  .log-pin-tray:has(.log-pin-item:nth-of-type(4)) .log-pin-count { position: absolute; clip-path: inset(50%); }
+  .log-pin-detail span, .log-drill span { display: none; }
+  .log-drill { font-size: 12px; }
   .log-toolbar { gap: 7px; padding-inline: 2px; }
   .log-toolbar h1 { font-size: 18px; }
   .log-tools, .log-view { gap: 4px; }
@@ -345,12 +385,15 @@
   .log-dialog header p { font-size: 11px; }
 }
 @media (max-width: 400px) {
+  .log-toolbar:has(.log-live:disabled) .log-live { font-size: 11px; padding-inline: 5px; }
   .log-conditions > .log-tool > svg, .log-filters > .log-tool > svg { display: none; }
   .log-nav label span { display: none; }
 }
 
 @media (max-width: 355px) {
   .log-toolbar h1 { font-size: 16px; }
+  .log-pin-item time { display: none; }
+  .log-row .log-event .log-sub { margin-left: 4px; }
   .log-toolbar { gap: 4px; }
   .log-tools { gap: 2px; }
   .log-tools .log-tool { min-width: 30px; }

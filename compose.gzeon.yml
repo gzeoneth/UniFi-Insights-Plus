@@ -1,10 +1,11 @@
 name: unifi-insights-gzeon
 services:
   insights:
-    image: ${INSIGHTS_IMAGE:-ghcr.io/gzeoneth/unifi-insights-plus:3.7.2-gzeon.16}
+    image: ${INSIGHTS_IMAGE:-ghcr.io/gzeoneth/unifi-insights-plus:3.7.2-gzeon.17}
     pull_policy: ${INSIGHTS_PULL_POLICY:-missing}
     restart: unless-stopped
-    stop_grace_period: 90s
+    # Allow the workers to drain and PostgreSQL to checkpoint before a forced exit.
+    stop_grace_period: 7m
     mem_limit: 4g
     shm_size: 256mb
     env_file:
@@ -42,7 +43,8 @@ services:
       interval: 30s
       timeout: 15s
       retries: 3
-      start_period: 90s
+      # A successful probe marks the service ready immediately, even during recovery grace.
+      start_period: 10m
 volumes:
   pgdata:
   ingest:

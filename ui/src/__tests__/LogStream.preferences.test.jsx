@@ -41,8 +41,8 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers() })
 describe('durable Log Stream preferences', () => {
   it('restores every applied filter, exact dates, page size, pause and hidden columns after a new browser session', async () => {
     const first = await renderView()
-    fireEvent.click(screen.getByRole('button', { name: 'Apply example filters' })); await flush()
     fireEvent.click(screen.getByRole('button', { name: 'Live' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Apply example filters' })); await flush()
     fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
     fireEvent.click(screen.getByRole('checkbox', { name: 'Country' }))
     fireEvent.click(screen.getByRole('button', { name: 'Next page' })); await flush()
@@ -51,10 +51,12 @@ describe('durable Log Stream preferences', () => {
     await renderView()
     expect(filters()).toMatchObject(applied)
     expect(fetchLogs.mock.calls[0][0]).toMatchObject({ ...applied, page: 1, cursor: null, count_mode: 'none' })
-    expect(screen.getByRole('button', { name: 'Paused' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Fixed range' })).toBeDisabled()
     expect(screen.getByTestId('columns')).toHaveTextContent('["country"]')
     const saved = JSON.parse(localStorage.getItem(storageKey))
     for (const key of ['page', 'cursor', 'page_cursor', 'next_cursor', 'data', 'count_mode']) expect(saved).not.toHaveProperty(key)
+    fireEvent.click(screen.getByRole('button', { name: 'Choose six hours' })); await flush()
+    expect(screen.getByRole('button', { name: 'Paused' })).toBeInTheDocument()
   })
 
   it('keeps a relative window rolling and uses the latest shared selection from another view', async () => {
@@ -101,14 +103,71 @@ describe('durable Log Stream preferences', () => {
     expect(fetchLogs.mock.lastCall[0]).toMatchObject({ time_range: '24h', per_page: 50, page: 1, ip: null })
   })
 
-  it('gives an explicit drill priority over stored scope and persists its exact custom dates', async () => {
+  it('keeps an explicit drill temporary without overwriting the previous search', async () => {
     localStorage.setItem(storageKey, JSON.stringify(applied))
     const drill = { src_ip: '192.0.2.99', protocol: 'UDP', time_from: '2026-02-01T01:00:00Z', time_to: '2026-02-01T02:00:00Z' }
     const first = await renderView({ drillFilters: drill })
     expect(fetchLogs.mock.calls[0][0]).toMatchObject({ ...drill, time_range: null, search: null, ip: null, service: null, filter_rules: null })
     first.unmount(); sessionStorage.clear(); fetchLogs.mockClear()
     await renderView()
-    expect(fetchLogs.mock.calls[0][0]).toMatchObject({ ...drill, time_range: null, page: 1 })
+    expect(fetchLogs.mock.calls[0][0]).toMatchObject({ ...applied, time_range: null, page: 1 })
+  })
+
+  it('keeps exact custom dates only after the user adopts the temporary filters', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-05-03T00:00:00Z'))
+    localStorage.setItem(storageKey, JSON.stringify(applied))
+    const drill = { log_type: 'dns', time_from: '2026-02-01T01:00:00Z', time_to: '2026-02-01T01:59:59.999999Z' }
+    const kept = vi.fn()
+    const first = await renderView({ drillSource: 'dashboard', drillFilters: drill, onDrillKept: kept })
+    expect(screen.getByRole('button', { name: 'Fixed range' })).toBeDisabled()
+    await act(() => vi.advanceTimersByTimeAsync(15000))
+    expect(fetchLogs).toHaveBeenCalledOnce()
+    expect(fetchLogs.mock.calls[0][0]).toMatchObject({ ...drill, time_range: null, rule_action: null })
+    expect(JSON.parse(localStorage.getItem(storageKey))).toEqual(applied)
+    fireEvent.click(screen.getByRole('button', { name: 'Keep filters' }))
+    expect(kept).toHaveBeenCalledOnce()
+    expect(screen.queryByText('Temporary filters')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await flush()
+    expect(fetchLogs).toHaveBeenCalledTimes(2)
+    first.unmount()
+    await renderView()
+    expect(screen.queryByText('Back to Dashboard')).toBeNull()
+    expect(fetchLogs.mock.lastCall[0]).toMatchObject({ ...drill, time_range: null, page: 1 })
+    await act(() => vi.advanceTimersByTimeAsync(15000))
+    expect(fetchLogs).toHaveBeenCalledTimes(3)
+  })
+
+  it('uses the exact metric cutoff on each live request when no end is specified', async () => {
+    vi.useFakeTimers()
+    const cutoff = '2026-02-01T01:00:00.123456Z'
+    await renderView({ drillSource: 'dashboard', drillFilters: { time_from: cutoff, log_type: null } })
+    expect(screen.getByRole('button', { name: 'Live' })).toBeInTheDocument()
+    await act(() => vi.advanceTimersByTimeAsync(5000))
+    expect(fetchLogs).toHaveBeenCalledTimes(2)
+    for (const [params] of fetchLogs.mock.calls) {
+      expect(params).toMatchObject({ time_from: cutoff, time_range: null, time_to: null, cursor: null, log_type: null })
+    }
+  })
+
+  it('restores a saved search after nested quick investigations without resetting pause or the shared time range', async () => {
+    localStorage.setItem(storageKey, JSON.stringify(applied))
+    localStorage.setItem(TR_KEY, '7d')
+    const view = await renderView()
+    view.rerender(<LogStream drillSource="quick" drillFilters={{ log_type: null, threat_min: 51, time_range: '6h' }} />)
+    await flush()
+    expect(fetchLogs.mock.lastCall[0]).toMatchObject({ log_type: null, threat_min: 51, time_range: '6h' })
+    fireEvent.click(screen.getByRole('button', { name: 'Live' }))
+    view.rerender(<LogStream drillSource="quick" drillFilters={{ log_type: 'dns', time_range: '1h' }} />)
+    await flush()
+    expect(fetchLogs.mock.lastCall[0]).toMatchObject({ log_type: 'dns', threat_min: null })
+    expect(localStorage.getItem(TR_KEY)).toEqual('7d')
+    fireEvent.click(screen.getByRole('button', { name: 'Restore previous search' }))
+    await flush()
+    expect(fetchLogs.mock.lastCall[0]).toMatchObject(applied)
+    fireEvent.click(screen.getByRole('button', { name: 'Choose six hours' })); await flush()
+    expect(screen.getByRole('button', { name: 'Live' })).toBeInTheDocument()
   })
 
   it('preserves absolute dates from legacy snapshots that also contain a relative range', async () => {

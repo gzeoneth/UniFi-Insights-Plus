@@ -1,4 +1,5 @@
 import { memo, useState } from 'react'
+import { showLogs } from '../lib/dashboardDrill'
 import { ArrowUpRight } from 'lucide-react'
 import { formatNumber, FlagIcon, countryName, decodeThreatCategories, formatServiceName, formatDateTime } from '../utils'
 import { getThreatLevel } from '../lib/threatPresentation'
@@ -27,12 +28,14 @@ function Address({ item, timeRange, action, destination }) {
   </>
 }
 
-function Reputation({ item }) {
+function Reputation({ item, timeRange }) {
   const details = [item.asn, item.city, item.rdns, decodeThreatCategories(item.threat_categories)].filter(Boolean).join(' · ')
   return <>
     <div className="flex items-center gap-1.5">
       <FlagIcon code={item.country} />
-      <span className="truncate" title={item.ip}>{item.ip}</span>
+      <button type="button" className="dash-link truncate" title={item.ip} onClick={() => showLogs({
+        time_range: timeRange, threat_min: 51, filter_rules: [{ field: 'remote_ip', operator: 'include', value: item.ip }],
+      })}>{item.ip}</button>
       <span className={`font-medium ${getThreatLevel(item.threat_score)?.color || ''}`}>{item.threat_score}%</span>
     </div>
     {(details || item.last_seen) && (
@@ -44,10 +47,14 @@ function Reputation({ item }) {
   </>
 }
 
-function Country({ item }) {
+function Country({ item, timeRange, action }) {
   const name = countryName(item.country)
   return <div className="flex gap-1.5 items-center" title={name}>
-    <FlagIcon code={item.country} /><span className="truncate">{name}</span>
+    <FlagIcon code={item.country} />
+    <button className="dash-link truncate" onClick={() => showLogs({
+      time_range: timeRange, country: item.country, rule_action: action,
+      ...(action === 'allow' ? { direction: 'outbound' } : {}),
+    })}>{name}</button>
   </div>
 }
 
@@ -59,8 +66,8 @@ const CATEGORIES = [
   { key: 'top_threat_ips', title: 'IP reputation alerts', render: Reputation },
   { key: 'countries', title: 'Countries' },
   { key: 'top_dns', title: 'DNS queries', label: item => item.dns_query },
-  { key: 'top_allowed_services', title: 'Allowed services', label: item => formatServiceName(item.service_name) },
-  { key: 'top_blocked_services', title: 'Blocked services', label: item => formatServiceName(item.service_name) },
+  { key: 'top_allowed_services', title: 'Allowed services', action: 'allow', label: item => formatServiceName(item.service_name) },
+  { key: 'top_blocked_services', title: 'Blocked services', action: 'block', label: item => formatServiceName(item.service_name) },
 ]
 
 function Ranking({ rows = [], limit, timeRange, category }) {
@@ -70,10 +77,15 @@ function Ranking({ rows = [], limit, timeRange, category }) {
     <ol className="dash-list">
       {rows.slice(0, limit).map((item, index) => {
         const name = category.label?.(item)
+        const service = category.label && category.action && item.service_name
         return (
           <li key={index}>
             <div className="min-w-0">
-              {category.label ? <div className="truncate" title={name}>{name || 'Unknown'}</div>
+              {service && !service.includes(',') && !service.startsWith('!') ? (
+                <button className="dash-link truncate max-w-full" title={name} onClick={() => showLogs({
+                  time_range: timeRange, rule_action: category.action, service,
+                })}>{name}</button>
+              ) : category.label ? <div className="truncate" title={name}>{name || 'Unknown'}</div>
                 : <Label item={item} timeRange={timeRange} action={category.action} destination={category.destination} />}
             </div>
             <span className="font-medium">{formatNumber(item.count)}</span>
@@ -108,7 +120,8 @@ export default memo(function DashboardRankings({ data, timeRange }) {
                   {['blocked', 'allowed'].map(action => (
                     <div className="min-w-0" key={action}>
                       <h4 className="dash-note">{action === 'allowed' ? 'Allowed outbound' : 'Blocked'}</h4>
-                      <Ranking rows={data[`top_${action}_countries`]} limit={limit} category={{ render: Country }} />
+                      <Ranking rows={data[`top_${action}_countries`]} limit={limit} timeRange={timeRange}
+                        category={{ render: Country, action: action === 'allowed' ? 'allow' : 'block' }} />
                     </div>
                   ))}
                 </div>

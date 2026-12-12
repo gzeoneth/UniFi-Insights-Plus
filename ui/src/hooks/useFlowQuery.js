@@ -1,6 +1,6 @@
 import { useRef } from 'react'
 import useSerializedPoll from './useSerializedPoll'
-import { readCache, writeCache } from '../lib/sessionCache'
+import { cacheGeneration, readCache, writeCache } from '../lib/sessionCache'
 
 export const FLOW_CACHE_MS = 30_000
 
@@ -15,9 +15,10 @@ export default function useFlowQuery(prefix, params, fetcher, refreshKey = 0, re
       const force = request.refreshKey !== completedRefresh.current
       const cached = !force && readCache(prefix, discriminator, FLOW_CACHE_MS)
       if (cached) return cached
+      const started = cacheGeneration()
       const data = await fetcher(request.query, options)
       if (!options.signal.aborted) {
-        writeCache(prefix, discriminator, data)
+        writeCache(prefix, discriminator, data, started)
         completedRefresh.current = request.refreshKey
       }
       return data

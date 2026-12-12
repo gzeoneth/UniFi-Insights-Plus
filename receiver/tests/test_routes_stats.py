@@ -263,3 +263,57 @@ class TestStatsTables:
         assert resp.status_code == 500
         body = resp.json()
         assert 'detail' in body
+
+
+@pytest.mark.parametrize('tier', ['overview', 'charts'])
+def test_bounds_reuse_exact_database_cutoff(client, tier):
+    test_client, mock_deps, _ = client
+    _, cursor = _mock_cursor_results(mock_deps, [[], []])
+    url = f'/api/stats/{tier}'
+    ordinary = test_client.get(url).json()
+    assert 'time_from' not in ordinary
+    opted_in = test_client.get(url, params={'bounds': True}).json()
+    assert datetime.fromisoformat(opted_in.pop('time_from')) == cursor.execute.call_args.args[1][0]
+    assert opted_in == ordinary
+    assert cursor.execute.call_count == 2
+
+
+@pytest.mark.parametrize('window, start, exclusive', [
+    ('7d', '2024-02-29', '2024-03-01'),
+    ('90d', '2024-02-26', '2024-03-04'),
+    ('365d', '2024-02-01', '2024-03-01'),
+    ('365d', '2024-12-01', '2025-01-01'),
+])
+def test_utc_period_ends_without_extra_query(client, window, start, exclusive):
+    test_client, mock_deps, _ = client
+    begin = datetime.fromisoformat(start).replace(tzinfo=timezone.utc)
+    end = datetime.fromisoformat(exclusive).replace(tzinfo=timezone.utc)
+    row = dict(period=begin, total=10, action_events=0)
+    _, cursor = _mock_cursor_results(mock_deps, [[row], [row]])
+    cursor.connection.get_parameter_status.return_value = 'UTC'
+    url = f'/api/stats/charts?time_range={window}'
+    ordinary = test_client.get(url).json()
+    assert 'period_ends' not in ordinary
+    opted_in = test_client.get(url + '&bounds=true').json()
+    assert opted_in['period_ends'] == {ordinary['logs_over_time'][0]['period']: end.isoformat()}
+    assert cursor.execute.call_count == 2
+
+
+def test_local_period_ends_honor_database_timezone(client):
+    test_client, mock_deps, _ = client
+    begin = datetime.fromisoformat('2024-03-10T00:00:00-05:00')
+    end = datetime.fromisoformat('2024-03-11T00:00:00-04:00')
+    _, cursor = _mock_cursor_results(mock_deps, [
+        [dict(period=begin, total=10, action_events=0)],
+        [dict(period=begin.isoformat(), end_at=end)],
+        [],
+    ])
+    cursor.connection.get_parameter_status.return_value = 'America/New_York'
+    url = '/api/stats/charts?time_range=7d&bounds=true'
+    actual = test_client.get(url).json()
+    assert actual['period_ends'] == {begin.isoformat(): end.isoformat()}
+    sql, args = cursor.execute.call_args.args
+    assert 'unnest(' in sql and 'FROM logs' not in sql
+    assert args == ['day', '1 day', [begin.isoformat()]]
+    assert test_client.get(url).json()['period_ends'] == {}
+    assert cursor.execute.call_count == 3

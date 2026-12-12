@@ -1,41 +1,46 @@
-/**
- * sessionStorage cache with TTL — shared across Dashboard, FlowView, etc.
- *
- * Keys are namespaced by prefix + version + a caller-supplied discriminator
- * (e.g. serialized filters). Data expires after CACHE_TTL_MS.
- */
+// Keep results and query parameters in this document only. Reading a hit never
+// extends its lifetime. Limit cardinality even when users explore many hosts.
+export const CACHE_TTL_MS = 10 * 60 * 1000
+export const CACHE_LIMIT = 24
+const entries = new Map()
+let generation = 0
+export const cacheGeneration = () => generation
+export const cacheKey = (prefix, discriminator) => prefix + ':v1:' + discriminator
 
-const CACHE_VERSION = 'v1'
-const CACHE_TTL_MS = 10 * 60 * 1000 // 10 minutes
-
-export { CACHE_TTL_MS }
-
-export function cacheKey(prefix, discriminator) {
-  return `${prefix}:${CACHE_VERSION}:${discriminator}`
+export function clearResultCache() {
+  generation++
+  entries.clear()
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const key = sessionStorage.key(i)
+      if (/^(dashboard|sankey|zone-matrix|host-detail|ip-pairs):v1:/.test(key)) sessionStorage.removeItem(key)
+    }
+  } catch { /* Storage may be disabled in an embedded console. */ }
 }
 
-export function readCache(prefix, discriminator, maxAgeMs = CACHE_TTL_MS) {
+export function readCache(prefix, discriminator, maxAgeMs) {
   return readCacheEntry(prefix, discriminator, maxAgeMs)?.data ?? null
 }
 
 export function readCacheEntry(prefix, discriminator, maxAgeMs = CACHE_TTL_MS) {
-  try {
-    const raw = sessionStorage.getItem(cacheKey(prefix, discriminator))
-    if (!raw) return null
-    const { fetchedAt, data } = JSON.parse(raw)
-    const age = Date.now() - fetchedAt
-    if (!Number.isFinite(fetchedAt) || age < 0 || age >= maxAgeMs) return null
-    return { fetchedAt, data }
-  } catch (e) { console.warn('Cache read failed:', e); return null }
+  const key = cacheKey(prefix, discriminator)
+  const entry = entries.get(key)
+  if (!entry) return null
+  const age = Date.now() - entry.fetchedAt
+  entries.delete(key)
+  if (age < 0 || age >= maxAgeMs) return null
+  entries.set(key, entry)
+  return entry
 }
 
-export function writeCache(prefix, discriminator, data) {
-  try {
-    sessionStorage.setItem(cacheKey(prefix, discriminator), JSON.stringify({ fetchedAt: Date.now(), data }))
-  } catch (e) { console.warn('Cache write failed:', e) }
+export function writeCache(prefix, discriminator, data, started = generation) {
+  if (started !== generation) return
+  const key = cacheKey(prefix, discriminator)
+  entries.delete(key)
+  entries.set(key, { fetchedAt: Date.now(), data })
+  if (entries.size > CACHE_LIMIT) entries.delete(entries.keys().next().value)
 }
 
 export function removeCache(prefix, discriminator) {
-  try { sessionStorage.removeItem(cacheKey(prefix, discriminator)) }
-  catch (e) { console.warn('Cache removal failed:', e) }
+  entries.delete(cacheKey(prefix, discriminator))
 }

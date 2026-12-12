@@ -42,7 +42,7 @@ describe('RetentionPolicy', () => {
     expect(screen.getByLabelText('Security events: days')).toHaveValue(null)
     expect(screen.getByLabelText('Allowed firewall events: days')).toHaveValue(null)
     expect(screen.getByLabelText('dns retention days')).toHaveValue(null)
-    expect(screen.getByText(/general 120 days; DNS 30 days/)).toBeInTheDocument()
+    expect(screen.getByText(/General 120 days · DNS 30 days/)).toBeInTheDocument()
     expect(screen.getByText(/does not immediately delete data/)).toBeInTheDocument()
     expect(apiFetch).toHaveBeenCalledExactlyOnceWith('/api/config/retention/policy')
   })
@@ -146,5 +146,59 @@ describe('RetentionPolicy', () => {
     expect(screen.getByText(/Results truncated/)).toBeInTheDocument()
     expect(screen.getByText(/do not include current raw records/)).toBeInTheDocument()
     await waitFor(() => expect(screen.getByRole('button', { name: 'Load summaries' })).not.toBeDisabled())
+  })
+
+  it('validates numeric periods and permits discarding edits without writes', async () => {
+    apiFetch.mockResolvedValue(response(defaults()))
+    render(<RetentionPolicy />)
+    const dns = await screen.findByLabelText('dns retention days')
+    const save = screen.getByRole('button', { name: 'Save policy' })
+    expect(dns).toHaveAttribute('placeholder', 'Inherit 30 days')
+    for (const value of ['0', '3651', '4.25']) {
+      fireEvent.change(dns, { target: { value } })
+      fireEvent.click(save)
+      expect(dns).toBeInvalid()
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Discard edits' }))
+    expect(dns).toHaveValue(null)
+    expect(apiFetch).toHaveBeenCalledOnce()
+  })
+
+  it('preserves a sub-GiB archive budget when updating other fields', async () => {
+    const policy = { ...defaults(), archive_max_bytes: 1024 ** 2 }
+    apiFetch.mockResolvedValue(response(policy))
+    render(<RetentionPolicy />)
+    const input = await screen.findByLabelText('Archive budget GiB')
+    expect(input).toBeValid()
+    fireEvent.change(screen.getByLabelText('dns retention days'), { target: { value: '14' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save policy' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Policy saved.')
+    expect(JSON.parse(apiFetch.mock.lastCall[1].body)).toMatchObject({
+      type_days: { dns: 14 }, archive_max_bytes: policy.archive_max_bytes,
+    })
+  })
+
+  it('retries loading and prevents invalid date ranges or stale results', async () => {
+    apiFetch.mockRejectedValueOnce(new Error('Unavailable')).mockResolvedValueOnce(response(defaults()))
+      .mockResolvedValueOnce({ summaries: [], start: '2024-01-01', end: '2024-12-31' })
+    render(<RetentionPolicy />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+    await screen.findByRole('button', { name: 'Save policy' })
+    const load = screen.getByRole('button', { name: 'Load summaries' })
+    const end = screen.getByLabelText('Summary end date')
+    fireEvent.change(screen.getByLabelText('Summary start date'), { target: { value: '2024-01-01' } })
+    fireEvent.change(end, { target: { value: '2023-01-01' } })
+    fireEvent.click(load)
+    expect(screen.getByRole('alert')).toHaveTextContent('on or after')
+    fireEvent.change(end, { target: { value: '2025-01-01' } })
+    fireEvent.click(load)
+    expect(screen.getByRole('alert')).toHaveTextContent('at most 366 days')
+    expect(apiFetch).toHaveBeenCalledTimes(2)
+    fireEvent.change(end, { target: { value: '2024-12-31' } })
+    fireEvent.click(load)
+    expect(await screen.findByRole('status')).toHaveTextContent('No archived-event summaries')
+    fireEvent.change(end, { target: { value: '2024-11-30' } })
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(apiFetch).toHaveBeenCalledTimes(3)
   })
 })

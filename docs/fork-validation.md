@@ -2,6 +2,29 @@
 
 The changes were tested against the upstream v3.7.2 base using synthetic events and disposable local databases. No live collector, gateway or production database was modified for these checks.
 
+## Investigation workflows, 3.7.2-gzeon.17
+
+### Database and browser
+
+With one million indexed synthetic events on PostgreSQL 16, the normal health route used two SELECT statements per request, down from six in .16. The compact header and container check used one. Auth status used two, down from six. These are local handler timings from 100 interleaved samples per variant after ten warmups. The setup used an external database, an active administrator, a stored quota and disabled analytics. The figures include connection timeout configuration but exclude HTTP and JSON encoding.
+
+| Route | .16 median / p95 | .17 median / p95 |
+| --- | ---: | ---: |
+| Health, full | 1.89 / 2.85 ms | 0.86 / 1.45 ms |
+| Health, compact | unavailable | 0.59 / 0.95 ms |
+| Auth status | 1.82 / 3.49 ms | 0.68 / 1.03 ms |
+
+The compact health response used 1,256 bytes against 5,380 bytes for full diagnostics. Diagnostic work can differ with analytics, storage and provider settings. The console requests the summary at half the previous header frequency.
+
+Headless Chrome loaded production bundles with intercepted synthetic responses. Six alternating trials per version and page size measured first visible rows after two animation frames. At 50 rows the median went from 73.3 to 76.4 ms, and at 1,000 from 82.3 to 84.4 ms. Median filter and tab changes stayed between 31 and 33 ms. These measurements exclude live network and database latency. Initial JS and CSS increased to 117,113 bytes gzipped, within the unchanged 135 KiB budget.
+
+### Release checks
+
+- 1,811 receiver tests passed with PostgreSQL 16, including restore tests. The separate embedded profile test passed in the packaged image. All 456 UI tests passed.
+- Synthetic browser checks covered 320, 390, 1,024 and 1,440 pixel widths in dark and light themes. Tested quick IP entry, pinned event comparison, exact chart windows, restoring the dashboard, request timings, shared-browser cleanup and explicit upstream release loading. Operations also passed tablet checks. No unrequested release-history fetch occurred.
+- Calendar checks included daylight saving boundaries for daily, weekly and monthly intervals. Simulated startup responses lasting over ten minutes kept retrying without worker exits. Unrelated connection errors exhausted the ordinary retry budget.
+- The isolated AMD64 image passed native HTTPS, authenticated requests, HTTP cache policy, compact health, static compression, synthetic UDP ingestion, filtered table and batch detail, CSV, dashboard, flow and aggregate checks after data mutations. A normal container stop recorded a completed PostgreSQL shutdown. The same container restarted with retained data and passed its health check.
+
 ## Database performance, 3.7.2-gzeon.16
 
 The baseline was `731a4ad` (.15). All workloads below used synthetic records in disposable PostgreSQL 16 databases. Timings are local measurements. Real hardware, disk activity, update patterns, filter selectivity and database cache state can change both costs and benefits.

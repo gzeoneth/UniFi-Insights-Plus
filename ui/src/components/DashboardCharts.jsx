@@ -1,4 +1,6 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { X } from 'lucide-react'
+import { intervalScope, showLogs } from '../lib/dashboardDrill'
 import { formatNumber } from '../utils'
 
 const VOLUME = [['count', 'Logs', 'var(--accent)']]
@@ -124,22 +126,38 @@ function Tooltip({ point, left }) {
   </div>
 }
 
-function Chart({ title, slots, series, bucket }) {
+function Chart({ title, slots, series, bucket, selected, onSelect, onProceed }) {
   // Isolating one action makes low-volume series readable without another API request.
   const [isolated, setIsolated] = useState(null)
   const plot = useMemo(() => buildPlot(slots, isolated ? [isolated] : series), [slots, series, isolated])
   const [active, setActive] = useState(null)
   const last = plot.points.length - 1
-  const index = Math.min(active ?? last, last)
+  const anchor = selected >= 0 ? selected : last
+  const index = Math.min(active ?? anchor, last)
   const position = (index + 0.5) * 100 / plot.points.length
   const formatter = bucket === 'month' ? month : BUCKETS[bucket][0] <= HOUR ? clock : date
-  const pointAt = event => {
+  const indexAt = event => {
     const { left, width } = event.currentTarget.getBoundingClientRect()
-    if (width) setActive(Math.max(0, Math.min(last, Math.floor((event.clientX - left) * plot.points.length / width))))
+    return width ? Math.max(0, Math.min(last, Math.floor((event.clientX - left) * plot.points.length / width))) : index
+  }
+  const pointAt = event => setActive(indexAt(event))
+  const activate = (index, plot) => {
+    onSelect(slots[index], plot)
+    // Keep the highlighted slot as the starting point after hiding the tooltip.
+    if (slots[index]) setActive(null)
   }
   const onKeyDown = event => {
     const next = { ArrowLeft: index - 1, ArrowRight: index + 1, ArrowUp: index + 1, ArrowDown: index - 1, Home: 0, End: last }
-    if (event.key === 'Escape') setActive(null)
+    if (event.key === 'Escape') { setActive(null); onSelect(null); return }
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      activate(index, event.currentTarget)
+      return
+    }
+    if (event.key === 'Tab' && !event.shiftKey && selected === index && onProceed(event.currentTarget)) {
+      event.preventDefault()
+      return
+    }
     if (!Object.hasOwn(next, event.key)) return
     event.preventDefault()
     setActive(Math.max(0, Math.min(last, next[event.key])))
@@ -161,11 +179,15 @@ function Chart({ title, slots, series, bucket }) {
       </div>
       {plot.ceiling > 0 ? (
         <div className="dash-plot" role="slider" tabIndex={0} aria-label={`${isolated?.[1] || title} by interval`}
-          aria-valuemin={1} aria-valuemax={last + 1} aria-valuenow={index + 1} aria-valuetext={describe(plot.points[index])}
-          onFocus={() => setActive(i => i ?? last)} onBlur={() => setActive(null)} onKeyDown={onKeyDown}
+          aria-describedby="chart-instructions" aria-valuemin={1} aria-valuemax={last + 1} aria-valuenow={index + 1} aria-valuetext={describe(plot.points[index])}
+          onFocus={() => setActive(i => i ?? anchor)} onBlur={() => setActive(null)} onKeyDown={onKeyDown}
+          onClick={event => activate(indexAt(event), event.currentTarget)} onPointerCancel={() => setActive(null)}
           onPointerMove={pointAt} onPointerDown={pointAt} onPointerLeave={event => {
             if (event.pointerType === 'mouse') setActive(null)
           }}>
+          {selected >= 0 && <div className="dash-selected" style={{
+            left: (100 * selected / slots.length) + '%', width: (100 / slots.length) + '%',
+          }} />}
           <Bars {...plot} formatter={formatter} />
           {active != null && <>
             <div className="dash-marker" style={{ left: `${position}%` }} />
@@ -183,10 +205,72 @@ function Chart({ title, slots, series, bucket }) {
 export default memo(function DashboardCharts({ data, timeRange }) {
   const bucket = Object.hasOwn(BUCKETS, data.bucket) ? data.bucket : legacyBucket(timeRange)
   const slots = useMemo(() => timeline(data, BUCKETS[bucket][0]), [data, bucket])
-  return (
+  const [selection, select] = useState(null)
+  const interval = useRef(null)
+  const origin = useRef(null)
+  const selected = selection ? slots.findIndex(row => row?.time === selection.time) : -1
+  const row = slots[selected]
+  const scope = row && intervalScope(row, bucket, data)
+
+  // Reveal the commands once per explicit selection, including a second tap
+  // on the same bar. A refresh may change counts without moving the viewport.
+  useLayoutEffect(() => {
+    if (selection) interval.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }, [selection])
+  function onSelect(point, plot) {
+    origin.current = plot
+    select(point ? { time: point.time } : null)
+  }
+  function onProceed(plot) {
+    if (plot !== origin.current || !interval.current) return false
+    interval.current.querySelector('button').focus()
+    return true
+  }
+  function clear() {
+    select(null)
+    origin.current?.focus()
+  }
+  function intervalKeyDown(event) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      clear()
+    } else if (event.key === 'Tab' && event.shiftKey && event.target === interval.current.querySelector('button')
+      && origin.current?.isConnected) {
+      event.preventDefault()
+      origin.current.focus()
+    }
+  }
+  const shared = { slots, bucket, selected, onSelect, onProceed }
+  return <>
     <div className="dash-pair">
-      <Chart title="Log volume" series={VOLUME} slots={slots} bucket={bucket} />
-      <Chart title="Firewall actions" series={ACTIONS} slots={slots} bucket={bucket} />
+      <Chart title="Log volume" series={VOLUME} {...shared} />
+      <Chart title="Firewall actions" series={ACTIONS} {...shared} />
     </div>
-  )
+    {slots.length > 0 && <>
+      <p id="chart-instructions" className={row ? 'sr-only' : 'dash-note'}>
+        Select a bar to inspect its logs. Use arrow keys to explore, Enter to select and Tab to reach the actions.
+      </p>
+      {row && <div className="dash-interval" ref={interval} role="region" aria-label="Selected interval" onKeyDown={intervalKeyDown}>
+        <div className="flex-1" aria-live="polite">
+          {scope ? <>
+            <div>{timestamp.format(Date.parse(scope.time_from))}</div>
+            <span className="dash-note">Until {timestamp.format(Date.parse(scope.time_to) + 1)} (exclusive)</span>
+          </> : 'Interval boundaries unavailable. Refresh the dashboard.'}
+        </div>
+        <div className="dash-drill-actions">
+          {scope && <>
+            <button className="console-button primary" onClick={() => showLogs(scope)}>
+              View {formatNumber(row.count)} logs
+            </button>
+            {ACTIONS.map(([key, label]) => row[key] > 0 && (
+              <button key={key} className="console-button" onClick={() => showLogs({
+                ...scope, log_type: 'firewall', rule_action: key,
+              })}>{formatNumber(row[key])} {label.toLowerCase()}</button>
+            ))}
+          </>}
+        </div>
+        <button className="icon-button" aria-label="Clear selected interval" onClick={clear}><X size={17} /></button>
+      </div>}
+    </>}
+  </>
 })

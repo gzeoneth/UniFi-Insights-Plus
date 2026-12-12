@@ -15,6 +15,7 @@ from psycopg2.extras import RealDictCursor
 from db import get_config, set_config
 from deps import get_conn, put_conn, enricher_db
 from request_auth import remember_bearer_context
+from proxy_trust import derive_proxy_token
 from request_work import phase, timed_phase
 
 logger = logging.getLogger('api.auth')
@@ -28,35 +29,13 @@ router = APIRouter()
 # The reverse proxy must send this token in the X-ULI-Proxy-Auth header.
 # No IP/subnet configuration needed.
 
-def _derive_proxy_token() -> str:
-    """Derive a deterministic proxy-auth token from the app secret."""
-    # @coderabbit: Fallback chain is intentional — SECRET_KEY is preferred, but
-    # internal-DB users have POSTGRES_PASSWORD and external-DB users have DB_PASSWORD.
-    # HMAC domain separation ('proxy-auth') prevents reuse as a DB credential.
-    # Empty-string fallback is safe: POSTGRES_PASSWORD is always set (required by
-    # PostgreSQL) for internal-DB, and DB_PASSWORD is required for external-DB.
-    # The only scenario where all three are unset is a broken deployment that
-    # can't connect to any database anyway — no HTTP traffic to protect.
-    secret = (os.environ.get('SECRET_KEY')
-              or os.environ.get('POSTGRES_PASSWORD')
-              or os.environ.get('DB_PASSWORD', ''))
-    return _hmac.new(secret.encode(), b'proxy-auth', hashlib.sha256).hexdigest()
-
-PROXY_AUTH_TOKEN = _derive_proxy_token()
-
-
-def log_proxy_token() -> None:
-    """Log the proxy auth token.  Must be called after logging.basicConfig()."""
-    logger.info(
-        "Proxy auth token (X-ULI-Proxy-Auth): %s  — configure your reverse proxy with this value",
-        PROXY_AUTH_TOKEN,
-    )
+PROXY_AUTH_TOKEN = derive_proxy_token()
 
 
 def _is_trusted_proxy(request: Request) -> bool:
     """Check if the request carries a valid X-ULI-Proxy-Auth header."""
     header = request.headers.get('x-uli-proxy-auth')
-    if not header:
+    if not PROXY_AUTH_TOKEN or not header or not header.isascii():
         return False
     return _hmac.compare_digest(PROXY_AUTH_TOKEN, header)
 
@@ -114,11 +93,18 @@ def _auth_enabled() -> bool:
     return enabled
 
 
+_ACTIVE_USER = 'EXISTS(SELECT 1 FROM users WHERE is_active = true)'
+_ACTIVE_ADMIN = """EXISTS(
+    SELECT 1 FROM users u JOIN roles r ON r.id = u.role_id
+    WHERE r.name = 'admin' AND u.is_active = true
+)"""
+
+
 def _has_users() -> bool:
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT EXISTS(SELECT 1 FROM users WHERE is_active = true)")
+            cur.execute(f"SELECT {_ACTIVE_USER}")
             return cur.fetchone()[0]
     finally:
         put_conn(conn)
@@ -129,13 +115,7 @@ def _has_admin() -> bool:
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """SELECT EXISTS(
-                    SELECT 1 FROM users u
-                    JOIN roles r ON r.id = u.role_id
-                    WHERE r.name = 'admin' AND u.is_active = true
-                )"""
-            )
+            cur.execute(f"SELECT {_ACTIVE_ADMIN}")
             return cur.fetchone()[0]
     finally:
         put_conn(conn)
@@ -402,24 +382,29 @@ def require_auth(request: Request) -> dict | None:
 @router.get("/api/auth/status")
 def auth_status(request: Request):
     """Public bootstrap endpoint for SPA."""
-    from routes.setup import setup_status as get_setup_status
-    setup_result = get_setup_status()
+    # Keep the auth decision on its existing path. Read all remaining
+    # bootstrap fields together, without checking the event table.
     auth_enabled = _auth_enabled()
-    result = {
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT {_ACTIVE_USER}, {_ACTIVE_ADMIN},
+                       (SELECT value FROM system_config WHERE key='setup_complete'),
+                       (SELECT value FROM system_config WHERE key='auth_session_ttl_hours')
+            """)
+            users, admin, setup_complete, session_ttl = cur.fetchone()
+    finally:
+        put_conn(conn)
+    return {
         "auth_enabled_effective": auth_enabled,
-        "has_users": _has_users(),
-        "has_admin": _has_admin(),
+        "has_users": users,
+        "has_admin": admin,
         "is_https": get_forwarded_proto(request) == 'https',
         "proxy_trusted": _is_trusted_proxy(request),
-        "setup_complete": setup_result.get('setup_complete', False),
-        "session_ttl_hours": int(get_config(enricher_db, 'auth_session_ttl_hours', 168) or 168),
+        "setup_complete": bool(setup_complete),
+        "session_ttl_hours": int(session_ttl or 168),
     }
-    # Expose proxy token only when auth is not active — the app is already
-    # fully unprotected at this point, so no additional risk.  Once auth is
-    # enabled this field is omitted; users get it from the admin-only endpoint.
-    if not auth_enabled:
-        result["proxy_token"] = PROXY_AUTH_TOKEN
-    return result
 
 
 @router.get("/api/auth/proxy-token")
@@ -434,6 +419,8 @@ def get_proxy_token(request: Request):
         raise HTTPException(403, "Session auth required — API tokens cannot retrieve proxy secret")
     if info.get('role_name') != 'admin':
         raise HTTPException(403, "Admin access required")
+    if not PROXY_AUTH_TOKEN:
+        raise HTTPException(503, "Proxy trust has no configured application secret")
     return {
         "token": PROXY_AUTH_TOKEN,
         "header_name": "X-ULI-Proxy-Auth",

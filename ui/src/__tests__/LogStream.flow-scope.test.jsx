@@ -32,7 +32,8 @@ afterEach(cleanup)
 
 describe('Flow to Log Stream scope', () => {
   it('preserves host exclusions, action, direction, protocol and exact interfaces on first and later drills', async () => {
-    const view = render(<LogStream drillFilters={drill} />)
+    const view = render(<LogStream drillFilters={drill} drillSource="flow-view" />)
+    expect(screen.getByRole('button', { name: 'Back to Flow View' })).toBeInTheDocument()
     await waitFor(() => expect(fetchLogs).toHaveBeenCalledOnce())
     expect(fetchLogs.mock.calls[0][0]).toMatchObject({ src_ip: drill.src_ip, dst_ip: drill.dst_ip, dst_port: '443',
       protocol: 'TCP', rule_action: 'block', direction: 'inter_vlan', exclude_groups: profile,
@@ -68,4 +69,12 @@ describe('Flow to Log Stream scope', () => {
 it('keeps the dashboard address rankings across event types and flow pairs scoped to firewall', () => {
   expect(flowDrillScope({ src_ip: '192.0.2.10', log_type: null }).log_type).toBeNull()
   expect(flowDrillScope({ src_ip: '192.0.2.10' }).log_type).toBe('firewall')
+})
+
+it('preserves scope on Dashboard drill downs without copying unrelated data', () => {
+  const scope = { ip: '192.0.2.3', threat_min: 51, log_type: 'dns', rule_action: 'block',
+    country: 'ZZ', asn: 'Example', interface: 'test-1', search: 'example.test', rule_name: 'DNS rule' }
+  const actual = flowDrillScope({ ...scope, src_port: 0, dst_port: 53, untrusted: 'not a filter' })
+  expect(actual).toMatchObject({ ...scope, src_port: '0', dst_port: '53' })
+  expect(actual).not.toHaveProperty('untrusted')
 })

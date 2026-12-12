@@ -14,13 +14,14 @@ from starlette.requests import Request
 def auth(monkeypatch):
     monkeypatch.setenv('SECRET_KEY', 'synthetic-test-secret')
     monkeypatch.setitem(sys.modules, 'deps', MagicMock())
-    monkeypatch.setitem(sys.modules, 'routes.setup', MagicMock())
     monkeypatch.delitem(sys.modules, 'routes.auth', raising=False)
     module = importlib.import_module('routes.auth')
     monkeypatch.setattr(module, 'get_config', lambda db, key, default=None: default)
     monkeypatch.setattr(module, '_auth_enabled', lambda: True)
     monkeypatch.setattr(module, '_has_users', lambda: True)
     monkeypatch.setattr(module, '_has_admin', lambda: True)
+    cur = module.get_conn.return_value.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = (True, True, True, 168)
     return module
 
 
@@ -101,3 +102,26 @@ def test_http_login_is_rejected_before_checking_credentials(auth):
         response = client.post('/api/auth/login', json={'username': 'test-admin', 'password': 'test-password'})
     assert response.status_code == 403
     auth.get_conn.assert_not_called()
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_status_is_public_configuration_only(auth, monkeypatch, enabled):
+    monkeypatch.setattr(auth, '_auth_enabled', lambda: enabled)
+    cur = auth.get_conn.return_value.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = (True, False, True, 24)
+    status = auth.auth_status(request())
+    assert status == {
+        'auth_enabled_effective': enabled, 'has_users': True, 'has_admin': False,
+        'is_https': True, 'proxy_trusted': False, 'setup_complete': True,
+        'session_ttl_hours': 24,
+    }
+    cur.execute.assert_called_once()
+    assert 'FROM logs' not in cur.execute.call_args.args[0]
+
+
+def test_admin_proxy_configuration_remains_available(auth):
+    req = request()
+    req.state.auth_info = {'user_id': 1, 'role_name': 'admin'}
+    result = auth.get_proxy_token(req)
+    assert result['header_name'] == 'X-ULI-Proxy-Auth'
+    assert result['token'] == auth.PROXY_AUTH_TOKEN

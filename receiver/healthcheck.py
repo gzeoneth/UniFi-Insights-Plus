@@ -29,7 +29,7 @@ def check_health():
     else:
         connection = http.client.HTTPConnection('127.0.0.1', 8000, timeout=10)
     try:
-        connection.request('GET', '/api/health')
+        connection.request('GET', '/api/health?summary=true')
         response = connection.getresponse()
         if response.status != 200:
             raise RuntimeError(f'API health returned HTTP {response.status}')

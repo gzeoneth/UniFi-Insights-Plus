@@ -3,13 +3,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import FilterBar from '../components/FilterBar'
 import LogStream from '../components/LogStream'
+import { ExclusionProfileProvider, EXCLUSION_SELECTION_KEY } from '../components/ExclusionProfiles'
 import { fetchInterfaces, fetchLog, fetchLogs, fetchProtocols, fetchServices, getExportUrl } from '../api'
 
 vi.mock('../api', () => ({
   fetchLogs: vi.fn(), fetchLog: vi.fn(), fetchSavedViews: async () => ({ views: [] }),
   fetchServices: vi.fn(), fetchProtocols: vi.fn(), fetchInterfaces: vi.fn(), getExportUrl: vi.fn(),
 }))
-vi.mock('../components/DateRangePicker', () => ({ default: () => null }))
 
 const row = id => ({
   id, log_type: 'dns', src_ip: '192.0.2.5', dst_ip: '198.51.100.12', timestamp: '2026-02-01T00:00:00Z',
@@ -33,6 +33,77 @@ afterEach(() => {
 })
 
 describe('Log Stream query controls', () => {
+  it('keeps open-ended metric drills live and precise when inspecting the calendar', async () => {
+    const cutoff = '2026-01-10T11:30:25.123456Z'
+    render(<LogStream drillSource="dashboard" drillFilters={{ time_from: cutoff, log_type: null }} />)
+    await screen.findByText('host-1.example.test')
+    expect(screen.getByText(/^Since /)).toHaveAttribute('title', cutoff)
+    fireEvent.click(screen.getByLabelText('Custom date range'))
+    expect(screen.getByLabelText('Through now')).toBeChecked()
+    expect(screen.getByLabelText('To')).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    expect(fetchLogs).toHaveBeenCalledOnce()
+    expect(getExportUrl.mock.lastCall[0]).toMatchObject({ time_from: cutoff, time_to: null, time_range: null })
+    fireEvent.click(screen.getByLabelText('Custom date range'))
+    fireEvent.click(screen.getByLabelText('Through now'))
+    expect(screen.getByLabelText('To')).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Close calendar' }))
+  })
+
+  it('selects the requested input without clearing or re-fetching the active search', async () => {
+    const previous = { ip: '192.0.2.42', search: 'test.example' }
+    localStorage.setItem('unifi-log-insight:log-filters:v1', JSON.stringify(previous))
+    const focused = vi.fn()
+    const view = render(<LogStream focusSearch={{ field: 'search' }} onSearchFocused={focused} />)
+    await screen.findByText('host-1.example.test')
+    const search = screen.getByLabelText('Search raw log')
+    expect(search).toHaveFocus()
+    expect([search.selectionStart, search.selectionEnd]).toEqual([0, previous.search.length])
+    view.rerender(<LogStream focusSearch={{ field: 'ip' }} onSearchFocused={focused} />)
+    expect(screen.getByLabelText('IP address or subnet')).toHaveFocus()
+    expect(search).toHaveValue(previous.search)
+    expect(focused).toHaveBeenCalledTimes(2)
+    expect(fetchLogs).toHaveBeenCalledOnce()
+    expect(fetchLogs.mock.lastCall[0]).toMatchObject(previous)
+  })
+
+  it('applies profile exclusions to a temporary scope and restores the selected view after edits', async () => {
+    const groups = [{ conditions: [{ field: 'service', operator: 'include', value: 'example' }] }]
+    localStorage.setItem(EXCLUSION_SELECTION_KEY, JSON.stringify({ name: 'Example profile', groups }))
+    const viewKey = 'unifi-log-insight:log-view-selection'
+    const app = drill => <ExclusionProfileProvider><LogStream drillSource="quick" drillFilters={drill} /></ExclusionProfileProvider>
+    const view = render(app())
+    await screen.findByText('host-1.example.test')
+    const selection = screen.getByLabelText('Log view')
+    fireEvent.change(selection, { target: { value: 'builtin:dns' } })
+    await waitFor(() => expect(fetchLogs.mock.lastCall[0].log_type).toBe('dns'))
+    const saved = localStorage.getItem(viewKey)
+    const rule = { field: 'remote_ip', operator: 'include', value: '198.51.100.5' }
+    const drill = {
+      log_type: null, direction: 'inter_vlan', rule_action: 'block', threat_min: 51,
+      filter_rules: [rule, { field: 'interface_in', operator: 'missing' }],
+    }
+    view.rerender(app(drill))
+    await waitFor(() => expect(fetchLogs.mock.lastCall[0]).toMatchObject({
+      ...drill, filter_rules: JSON.stringify(drill.filter_rules), exclude_groups: JSON.stringify(groups),
+    }))
+    expect(screen.getByRole('button', { name: 'Remove Action · Block' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Remove Direction · Inter-VLAN' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Inbound interface is missing' }))
+    await waitFor(() => expect(fetchLogs.mock.lastCall[0]).toMatchObject({
+      filter_rules: JSON.stringify([rule]), threat_min: 51, exclude_groups: JSON.stringify(groups),
+    }))
+    fireEvent.change(selection, { target: { value: 'builtin:blocks' } })
+    await waitFor(() => expect(fetchLogs.mock.lastCall[0].log_type).toBe('firewall'))
+    expect(localStorage.getItem(viewKey)).toBe(saved)
+    fireEvent.click(screen.getByRole('button', { name: 'Restore previous search' }))
+    await waitFor(() => expect(fetchLogs.mock.lastCall[0]).toMatchObject({
+      log_type: 'dns', direction: null, rule_action: null, threat_min: null, exclude_groups: JSON.stringify(groups),
+    }))
+    expect(selection).toHaveValue('builtin:dns')
+    expect(localStorage.getItem(viewKey)).toBe(saved)
+  })
+
   it('does not replay restored inputs or overwrite a new scope with a previous timer', async () => {
     vi.useFakeTimers()
     const onChange = vi.fn()

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { fetchAuthStatus, fetchAuthMe, authChangePassword, authSetup, updateSessionTtl, fetchProxyToken } from '../api'
 import CopyButton from './CopyButton'
+import BrowserPrivacy from './BrowserPrivacy'
 
 const INPUT_CLS = 'w-full px-3 py-1.5 bg-black border border-gray-700 rounded text-sm text-gray-200 placeholder-gray-500 focus:outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20'
 
@@ -34,9 +35,6 @@ export default function SettingsSecurity({ onAuthEnabled }) {
   const [ttlSaving, setTtlSaving] = useState(false)
   const [ttlStatus, setTtlStatus] = useState(null) // 'saved' | 'error'
 
-  // Proxy trust token
-  const [proxyToken, setProxyToken] = useState(null)
-
   const requestId = useRef(0)
   const reload = useCallback(async function reload() {
     const request = ++requestId.current
@@ -47,24 +45,11 @@ export default function SettingsSecurity({ onAuthEnabled }) {
         fetchAuthMe(),
       ])
       if (request !== requestId.current) return
-      setProxyToken(null)
       setMe(meResp.status === 'fulfilled' ? meResp.value : null)
       if (status.status === 'fulfilled' && typeof status.value?.auth_enabled_effective === 'boolean') {
-        setAuthStatus(status.value)
-        if (status.value.session_ttl_hours) setSessionTtl(status.value.session_ttl_hours)
-        // Load proxy token from admin-only endpoint (post-auth only)
-        if (status.value.auth_enabled_effective) {
-          try {
-            const tokenResp = await fetchProxyToken()
-            if (request === requestId.current) setProxyToken(tokenResp.token)
-          } catch (err) {
-            // 401/403 expected for non-admin users — only log unexpected errors.
-            const errStatus = err?.status
-            if (errStatus !== 401 && errStatus !== 403 && err?.message !== 'Session expired') {
-              console.error('Failed to fetch proxy token:', err)
-            }
-          }
-        }
+        const { auth_enabled_effective, has_admin, is_https, proxy_trusted, session_ttl_hours } = status.value
+        setAuthStatus({ auth_enabled_effective, has_admin, is_https, proxy_trusted, session_ttl_hours })
+        if (session_ttl_hours) setSessionTtl(session_ttl_hours)
       } else {
         setAuthStatus(null)
       }
@@ -126,8 +111,7 @@ export default function SettingsSecurity({ onAuthEnabled }) {
       await updateSessionTtl(sessionTtl)
       setAuthStatus(prev => ({ ...prev, session_ttl_hours: sessionTtl }))
       setTtlStatus('saved')
-    } catch (err) {
-      console.error('Failed to save session TTL:', err)
+    } catch {
       setTtlStatus('error')
     } finally {
       setTtlSaving(false)
@@ -157,12 +141,16 @@ export default function SettingsSecurity({ onAuthEnabled }) {
   )
 
   if (!authStatus) return (
-    <div role="alert" className="flex items-center gap-3 text-sm">
-      Could not verify authentication status.
-      <button type="button" className="console-button" onClick={reload}>Retry</button>
+    <div className="space-y-8">
+      <div role="alert" className="flex items-center gap-3 text-sm">
+        Could not verify authentication status.
+        <button type="button" className="console-button" onClick={reload}>Retry</button>
+      </div>
+      <BrowserPrivacy />
     </div>
   )
   const authEnabled = authStatus.auth_enabled_effective
+  const admin = authEnabled && me?.authenticated === true && me.role === 'admin'
 
   return (
     <div className="space-y-8">
@@ -273,74 +261,6 @@ export default function SettingsSecurity({ onAuthEnabled }) {
                     </ul>
                   </div>
                   </>
-                ) : window.location.protocol === 'https:' && authStatus?.proxy_token ? (
-                    <div className="space-y-4">
-                      <div className="flex items-center gap-2 bg-yellow-500/10 border border-yellow-500/30 rounded px-3 py-2">
-                        <svg className="w-4 h-4 text-yellow-400 shrink-0" fill="currentColor" viewBox="0 0 20 20">
-                          <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
-                        </svg>
-                        <p className="text-sm text-yellow-400/90">
-                          HTTPS detected but not reaching the app. Your reverse proxy needs to forward the <code className="px-1 py-0.5 bg-yellow-500/15 rounded text-yellow-300 text-sm">X-ULI-Proxy-Auth</code> header.
-                        </p>
-                      </div>
-
-                      <div className="space-y-2">
-                        <p className="text-sm text-gray-200 font-medium">Your proxy token</p>
-                        <div className="rounded bg-black border border-gray-800 p-3 overflow-x-auto">
-                          <pre className="text-sm text-gray-300 font-mono whitespace-pre select-all">{authStatus.proxy_token}</pre>
-                        </div>
-                        <div className="flex items-center justify-end gap-1.5">
-                          <span className="text-sm text-gray-300">Copy token</span>
-                          <CopyButton text={authStatus.proxy_token} color="text-teal-400 hover:text-teal-300" className="ml-0" />
-                        </div>
-                      </div>
-
-                      <details className="group">
-                        <summary className="flex items-center gap-1 cursor-pointer text-sm font-medium text-gray-300 list-none">
-                          <span className="transition-transform group-open:rotate-90">&#x25B8;</span> Proxy configuration examples
-                        </summary>
-                        <div className="mt-2 space-y-3">
-                          <div className="space-y-1.5">
-                            <p className="text-sm text-gray-400">Nginx</p>
-                            <div className="rounded bg-black border border-gray-800 p-3 overflow-x-auto">
-                              <pre className="text-sm text-gray-300 font-mono whitespace-pre">{`proxy_set_header X-ULI-Proxy-Auth "${authStatus.proxy_token}";`}</pre>
-                            </div>
-                            <div className="flex items-center justify-end gap-1.5">
-                              <span className="text-sm text-gray-300">Copy</span>
-                              <CopyButton text={`proxy_set_header X-ULI-Proxy-Auth "${authStatus.proxy_token}";`} color="text-teal-400 hover:text-teal-300" className="ml-0" />
-                            </div>
-                          </div>
-                          <div className="space-y-1.5">
-                            <p className="text-sm text-gray-400">Caddy</p>
-                            <div className="rounded bg-black border border-gray-800 p-3 overflow-x-auto">
-                              <pre className="text-sm text-gray-300 font-mono whitespace-pre">{`header_up X-ULI-Proxy-Auth "${authStatus.proxy_token}"`}</pre>
-                            </div>
-                            <div className="flex items-center justify-end gap-1.5">
-                              <span className="text-sm text-gray-300">Copy</span>
-                              <CopyButton text={`header_up X-ULI-Proxy-Auth "${authStatus.proxy_token}"`} color="text-teal-400 hover:text-teal-300" className="ml-0" />
-                            </div>
-                          </div>
-                          <div className="space-y-1.5">
-                            <p className="text-sm text-gray-400">Traefik</p>
-                            <div className="rounded bg-black border border-gray-800 p-3 overflow-x-auto">
-                              <pre className="text-sm text-gray-300 font-mono whitespace-pre">{`- "traefik.http.middlewares.uli-auth.headers.customrequestheaders.X-ULI-Proxy-Auth=${authStatus.proxy_token}"`}</pre>
-                            </div>
-                            <div className="flex items-center justify-end gap-1.5">
-                              <span className="text-sm text-gray-300">Copy</span>
-                              <CopyButton text={`traefik.http.middlewares.uli-auth.headers.customrequestheaders.X-ULI-Proxy-Auth=${authStatus.proxy_token}`} color="text-teal-400 hover:text-teal-300" className="ml-0" />
-                            </div>
-                          </div>
-                        </div>
-                      </details>
-
-                      <p className="text-sm text-gray-500">
-                        Add the header to your reverse proxy config, then refresh this page.{' '}
-                        <a href="https://insightsplus.dev/docs/authentication#reverse-proxy" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-gray-400 hover:text-gray-300 transition-colors">
-                          Full guide
-                          <svg className="w-3 h-3" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" /></svg>
-                        </a>
-                      </p>
-                    </div>
                   ) : (
                     <div className="flex items-start gap-2 bg-yellow-500/10 border border-yellow-500/30 rounded px-3 py-2">
                       <svg className="w-4 h-4 text-yellow-400 shrink-0 mt-0.5" fill="currentColor" viewBox="0 0 20 20">
@@ -456,6 +376,8 @@ export default function SettingsSecurity({ onAuthEnabled }) {
         </div>
       </section>
 
+      <BrowserPrivacy />
+
       {authEnabled && (
         <section>
           <h2 className="text-base font-semibold text-gray-300 mb-3 uppercase tracking-wider">Session Duration</h2>
@@ -463,6 +385,7 @@ export default function SettingsSecurity({ onAuthEnabled }) {
             <div className="p-5">
               <div className="flex items-center gap-3 max-w-sm">
                 <select
+                  aria-label="Session duration"
                   value={sessionTtl}
                   onChange={e => { setSessionTtl(Number(e.target.value)); setTtlStatus(null) }}
                   className="px-3 py-1.5 bg-black border border-gray-700 rounded text-sm text-gray-200 focus:outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
@@ -489,142 +412,146 @@ export default function SettingsSecurity({ onAuthEnabled }) {
               </div>
               <p className="mt-2 text-sm text-gray-500">How long sessions remain valid before requiring re-login. Changes apply to new sessions only.</p>
             </div>
-            <div className="border-t border-gray-800" />
-            <div className="px-5 py-3 flex items-center justify-between">
-              <div>
-                {ttlStatus === 'saved' && <span className="text-sm text-emerald-400">Session duration updated</span>}
-                {ttlStatus === 'error' && <span className="text-sm text-red-400">Failed to save</span>}
-              </div>
-              <div /> {/* flex spacer — pushes status text left in justify-between layout */}
-            </div>
-          </div>
-        </section>
-      )}
-
-      {proxyToken && (
-        <section>
-          <h2 className="text-base font-semibold text-gray-300 mb-3 uppercase tracking-wider">Reverse Proxy Trust</h2>
-          <div className="rounded-lg border border-gray-700 bg-gray-950">
-            {/* Warning */}
-            {!authStatus?.proxy_trusted && !authStatus?.is_https && (
-              <div className="m-5 mb-0 flex items-center gap-2 bg-yellow-500/10 border border-yellow-500/30 rounded px-3 py-2">
-                <svg className="w-4 h-4 text-yellow-400 shrink-0" fill="currentColor" viewBox="0 0 20 20">
-                  <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
-                </svg>
-                <p className="text-sm text-yellow-400/90">HTTPS is not verified. Use the app's HTTPS address, or configure your TLS reverse proxy to send the <span className="font-mono">X-ULI-Proxy-Auth</span> header.</p>
+            {ttlStatus && (
+              <div className="border-t border-gray-800 px-5 py-3 text-sm">
+                {ttlStatus === 'saved'
+                  ? <span role="status" className="text-emerald-400">Session duration updated</span>
+                  : <span role="alert" className="text-red-400">Failed to save</span>}
               </div>
             )}
-
-            {/* Token */}
-            <div className="p-5 space-y-3">
-              <p className="text-sm text-gray-400">
-                If you use a reverse proxy, add this header so the app can trust its HTTPS and client IP headers. Direct HTTPS connections do not need a proxy header.
-              </p>
-              <div className="rounded bg-black border border-gray-800 p-3 overflow-x-auto">
-                <pre className="text-sm text-gray-300 font-mono whitespace-pre select-all">{proxyToken}</pre>
-              </div>
-              <div className="flex items-center justify-end gap-1.5">
-                <span className="text-sm text-gray-300">Copy token</span>
-                <CopyButton text={proxyToken} color="text-teal-400 hover:text-teal-300" className="ml-0" />
-              </div>
-            </div>
-
-            <div className="border-t border-gray-800" />
-
-            {/* Proxy setup instructions — collapsible */}
-            <div className="p-5">
-              <details className="group">
-                <summary className="flex items-center gap-1 cursor-pointer text-base font-semibold text-gray-300 mb-3 uppercase tracking-wider list-none">
-                  <span className="transition-transform group-open:rotate-90">&#x25B8;</span> Proxy Setup Instructions
-                </summary>
-                <div className="rounded-lg border border-gray-700 bg-gray-950">
-                  {/* nginx */}
-                  <div className="p-5 space-y-3">
-                    <div className="flex items-center gap-2">
-                      <img src="/nginx-logo.png" alt="Nginx" className="w-4 h-4 shrink-0" />
-                      <p className="text-base font-semibold text-gray-200">Nginx</p>
-                    </div>
-                    <p className="text-sm text-gray-400">
-                      Add this line inside your <span className="font-mono text-gray-300">location /</span> block:
-                    </p>
-                    <div className="rounded bg-black border border-gray-800 p-3 overflow-x-auto">
-                      <pre className="text-sm text-gray-300 font-mono whitespace-pre">{`location / {\n    proxy_set_header X-ULI-Proxy-Auth "${proxyToken}";\n    # ... your existing proxy_pass and other headers ...\n}`}</pre>
-                    </div>
-                    <div className="flex items-center justify-end gap-1.5">
-                      <span className="text-sm text-gray-300">Copy header line</span>
-                      <CopyButton text={`proxy_set_header X-ULI-Proxy-Auth "${proxyToken}";`} color="text-teal-400 hover:text-teal-300" className="ml-0" />
-                    </div>
-                    <div className="flex items-center gap-2 bg-yellow-500/10 border border-yellow-500/30 rounded px-3 py-2">
-                      <svg className="w-4 h-4 text-yellow-400 shrink-0" fill="currentColor" viewBox="0 0 20 20">
-                        <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
-                      </svg>
-                      <p className="text-sm text-yellow-400/90">
-                        <strong>Nginx Proxy Manager:</strong> Use <strong>Custom Locations</strong> (not the Advanced tab). Add a <span className="font-mono">/</span> location and paste the header line above. The Advanced tab places headers at server level, which nginx silently drops when the location block has its own.{' '}
-                        <a href="https://insightsplus.dev/docs/authentication#reverse-proxy" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 underline text-yellow-300 hover:text-yellow-200">
-                          Full setup guide
-                          <svg className="w-3 h-3" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" /></svg>
-                        </a>
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="border-t border-gray-800" />
-
-                  {/* Caddy */}
-                  <div className="p-5 space-y-3">
-                    <div className="flex items-center gap-2">
-                      <img src="/caddy-logo.png" alt="Caddy" className="w-4 h-4 shrink-0" />
-                      <p className="text-base font-semibold text-gray-200">Caddy</p>
-                    </div>
-                    <p className="text-sm text-gray-400">
-                      Add <span className="font-mono text-gray-300">header_up</span> inside your <span className="font-mono text-gray-300">reverse_proxy</span> block:
-                    </p>
-                    <div className="rounded bg-black border border-gray-800 p-3 overflow-x-auto">
-                      <pre className="text-sm text-gray-300 font-mono whitespace-pre">{`reverse_proxy <your-host>:8090 {\n    header_up X-ULI-Proxy-Auth "${proxyToken}"\n}`}</pre>
-                    </div>
-                    <div className="flex items-center justify-end gap-1.5">
-                      <span className="text-sm text-gray-300">Copy snippet</span>
-                      <CopyButton text={`header_up X-ULI-Proxy-Auth "${proxyToken}"`} color="text-teal-400 hover:text-teal-300" className="ml-0" />
-                    </div>
-                  </div>
-
-                  <div className="border-t border-gray-800" />
-
-                  {/* Traefik */}
-                  <div className="p-5 space-y-3">
-                    <div className="flex items-center gap-2">
-                      <img src="/traefik-logo.png" alt="Traefik" className="w-4 h-4 shrink-0" />
-                      <p className="text-base font-semibold text-gray-200">Traefik</p>
-                    </div>
-                    <p className="text-sm text-gray-400">
-                      Add these Docker labels to your service in <span className="font-mono text-gray-300">docker-compose.yml</span>:
-                    </p>
-                    <div className="rounded bg-black border border-gray-800 p-3 overflow-x-auto">
-                      <pre className="text-sm text-gray-300 font-mono whitespace-pre">{`labels:\n  - "traefik.http.middlewares.uli-auth.headers.customrequestheaders.X-ULI-Proxy-Auth=${proxyToken}"\n  - "traefik.http.routers.<your-router>.middlewares=uli-auth"`}</pre>
-                    </div>
-                    <div className="flex items-center justify-end gap-1.5">
-                      <span className="text-sm text-gray-300">Copy middleware label</span>
-                      <CopyButton text={`traefik.http.middlewares.uli-auth.headers.customrequestheaders.X-ULI-Proxy-Auth=${proxyToken}`} color="text-teal-400 hover:text-teal-300" className="ml-0" />
-                    </div>
-                  </div>
-                </div>
-              </details>
-            </div>
-
-            {/* Help text */}
-            <div className="border-t border-gray-800" />
-            <div className="px-5 py-3">
-              <p className="text-sm text-gray-500">
-                Token derived from SECRET_KEY, POSTGRES_PASSWORD, or DB_PASSWORD (first non-empty wins). If the secret changes, update your proxy config.{' '}
-                <a href="https://insightsplus.dev/docs/authentication#reverse-proxy" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 underline text-gray-400 hover:text-gray-300">
-                  Full setup guide
-                  <svg className="w-3 h-3" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" /></svg>
-                </a>
-              </p>
-            </div>
           </div>
         </section>
       )}
+
+      {(!authEnabled || admin) && <ProxyTrust status={authStatus} admin={admin} />}
+    </div>
+  )
+}
+
+const PROXY_COMMAND = 'docker compose -f compose.gzeon.yml exec insights /app/venv/bin/python -m proxy_trust'
+
+function ProxyTrust({ status, admin }) {
+  const [token, setToken] = useState('')
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState(false)
+  const active = useRef(null)
+
+  const cancel = useCallback(() => {
+    if (!active.current) return
+    const { controller, timer } = active.current
+    active.current = null
+    clearTimeout(timer)
+    controller.abort()
+  }, [])
+
+  const hide = useCallback(() => {
+    cancel()
+    setToken('')
+    setPending(false)
+    setError(false)
+  }, [cancel])
+
+  useEffect(() => {
+    const changed = () => { if (document.hidden) hide() }
+    document.addEventListener('visibilitychange', changed)
+    window.addEventListener('pagehide', hide)
+    return () => {
+      cancel()
+      document.removeEventListener('visibilitychange', changed)
+      window.removeEventListener('pagehide', hide)
+    }
+  }, [cancel, hide])
+
+  async function reveal() {
+    if (active.current || document.hidden || !admin || !status.is_https) return
+    const controller = new AbortController()
+    // Start the limit at the click, including time spent awaiting the server.
+    active.current = { controller, timer: setTimeout(hide, 45000) }
+    setPending(true)
+    setError(false)
+    try {
+      const result = await fetchProxyToken({ signal: controller.signal })
+      if (controller.signal.aborted) return
+      if (document.hidden) return hide()
+      if (typeof result?.token !== 'string' || !result.token) throw new Error()
+      setToken(result.token)
+      setPending(false)
+    } catch {
+      if (controller.signal.aborted) return
+      cancel()
+      setPending(false)
+      setError(true)
+    }
+  }
+
+  return (
+    <section className="space-y-3 text-sm" aria-label="Reverse proxy trust">
+      <h3 className="font-semibold">Reverse proxy trust</h3>
+      <p className="muted">
+        Direct HTTPS connections do not need a proxy header. For a TLS reverse proxy,
+        configure <code>X-ULI-Proxy-Auth</code> to verify forwarded HTTPS and client addresses.
+      </p>
+      {status.proxy_trusted && status.is_https && <p className="text-emerald-400">Proxy header verified</p>}
+      {!status.is_https && (
+        <p className="text-yellow-400">HTTPS is not verified. Use the app’s HTTPS address or configure the proxy header, then reload.</p>
+      )}
+      <details open={!status.is_https} className="space-y-2">
+        <summary className="cursor-pointer font-medium">Set up from the container terminal</summary>
+        <p className="muted">
+          On the server, run this command in the fork’s Compose directory. For other deployments, run
+          {' '}<code>/app/venv/bin/python -m proxy_trust</code> in the running container’s interactive terminal.
+        </p>
+        <div className="flex items-center gap-2">
+          <code className="select-all break-all">{PROXY_COMMAND}</code>
+          {navigator.clipboard?.writeText && <CopyButton text={PROXY_COMMAND} />}
+        </div>
+        <p className="muted">
+          Put the displayed header in your proxy configuration and reload the proxy.
+          Keep the value private. Repeat setup if the application secret changes.
+        </p>
+      </details>
+      {admin && status.is_https && (
+        <>
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="button" className="console-button" onClick={token || pending ? hide : reveal}>
+              {pending ? 'Cancel request' : token ? 'Hide token' : 'Reveal proxy token'}
+            </button>
+            <span className="muted" role="status">
+              {pending ? 'Requesting token…' : 'Hides after 45 seconds or when you leave this tab.'}
+            </span>
+          </div>
+          {error && <p role="alert">Could not retrieve the token. Retry or use the container terminal.</p>}
+          {token && <ProxySnippets token={token} />}
+        </>
+      )}
+    </section>
+  )
+}
+
+function ProxySnippets({ token }) {
+  const snippets = [
+    ['Nginx', 'Add inside the location / block. In Nginx Proxy Manager, use Custom Locations for /.',
+      `proxy_set_header X-ULI-Proxy-Auth "${token}";`],
+    ['Caddy', 'Add inside your reverse_proxy block.', `header_up X-ULI-Proxy-Auth "${token}"`],
+    ['Traefik', 'Add this Docker label and attach the uli-auth middleware to your router.',
+      `traefik.http.middlewares.uli-auth.headers.customrequestheaders.X-ULI-Proxy-Auth=${token}`],
+  ]
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center gap-2">
+        <code className="select-all break-all">{token}</code>
+        {navigator.clipboard?.writeText && <CopyButton text={token} />}
+      </div>
+      {snippets.map(([name, description, line]) => (
+        <details key={name} className="space-y-2">
+          <summary className="cursor-pointer font-medium">{name}</summary>
+          <p className="muted">{description}</p>
+          <div className="flex items-center gap-2">
+            <code className="select-all break-all">{line}</code>
+            {navigator.clipboard?.writeText && <CopyButton text={line} />}
+          </div>
+        </details>
+      ))}
     </div>
   )
 }

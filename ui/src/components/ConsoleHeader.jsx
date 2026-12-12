@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import {
   Activity, ChartNoAxesCombined, ChevronDown, Globe2, ListFilter, LogOut,
-  Moon, Network, Settings, Sun, TriangleAlert,
+  Moon, Network, Search, Settings, Sun, TriangleAlert,
 } from 'lucide-react'
 import { collectionStatus } from '../lib/collectionStatus'
 import ExclusionProfiles from './ExclusionProfiles'
@@ -30,7 +30,7 @@ function shortDate(input) {
   return Number.isFinite(+date) ? dateFormat.format(date) : '—'
 }
 
-function SystemStatus({ health, failed, onOperations }) {
+function SystemStatus({ health, failed, onOperations, onPerformance }) {
   const [open, setOpen] = useState(false)
   const ref = useRef(null)
   const toggle = useRef(null)
@@ -96,12 +96,13 @@ function SystemStatus({ health, failed, onOperations }) {
           {failed && <p className="text-amber-300">Values reflect the last successful check.</p>}
         </>}
         <button className="console-button w-full" onClick={openOperations}>Open collection health</button>
+        <button className="console-button w-full mt-2" onClick={() => { setOpen(false); onPerformance() }}>View request performance</button>
       </section>}
     </div>
   </>
 }
 
-export default function ConsoleHeader({ activeTab, navigate, health, failed, theme, toggleTheme, logout, settings, embedded }) {
+export default function ConsoleHeader({ activeTab, navigate, health, failed, theme, toggleTheme, logout, settings, embedded, openActions }) {
   const switchTheme = theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'
   return <header className="console-header">
     {!embedded && <Brand />}
@@ -114,8 +115,12 @@ export default function ConsoleHeader({ activeTab, navigate, health, failed, the
       </button>)}
     </nav>
     <div className="console-actions">
+      <button className="icon-button quick-open" onClick={openActions} aria-label="Quick actions" aria-haspopup="dialog"
+        aria-keyshortcuts="Control+k Meta+k" title="Quick actions (Ctrl or ⌘ K)"><Search size={17} />
+        <kbd>{/Mac|iPad|iPhone/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'}</kbd>
+      </button>
       <ExclusionProfiles activeTab={activeTab} />
-      <SystemStatus health={health} failed={failed} onOperations={() => navigate('operations', true)} />
+      <SystemStatus health={health} failed={failed} onPerformance={() => navigate('operations', 'performance')} onOperations={() => navigate('operations', true)} />
       <span className="action-divider" />
       <button className="icon-button" title={switchTheme} aria-label={switchTheme} onClick={toggleTheme}>
         {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
