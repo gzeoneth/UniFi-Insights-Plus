@@ -104,6 +104,37 @@ describe('remembered navigation', () => {
 })
 
 describe('collection status indicator', () => {
+  it.each([
+    ['feed_silent', 'Feed silent', 'Check syslog forwarding'],
+    ['feed_no_firewall', 'No firewall logs', 'Check gateway logging and parsing'],
+    ['feed_delayed', 'Feed delayed', 'Check delivery and the gateway clock'],
+    ['feed_config', 'Invalid feed settings', 'needs a valid configuration'],
+  ])('explains %s using only the lightweight summary', async (reason, label, detail) => {
+    fetchHealth.mockResolvedValue({ status: 'ok', version: '3.3.0', ingestion: {
+      status: 'fresh', collection: { state: 'delayed', attention_required: true, attention_reasons: [reason] },
+    } })
+    render(<App />)
+    await screen.findByRole('button', { name: label })
+    const status = screen.getByRole('button', { name: 'System status' })
+    expect(status.querySelector('span')).toHaveClass('bg-amber-400')
+    fireEvent.click(status)
+    const panel = screen.getByRole('region', { name: 'System status details' })
+    expect(panel).toHaveTextContent(detail)
+    expect(panel).toHaveTextContent(label)
+  })
+
+  it.each([
+    ['stale', 'unknown', 'stale_snapshot'],
+    ['fresh', 'error', 'worker_error'],
+  ])('prioritizes %s receiver state over a feed warning', async (status, state, reason) => {
+    fetchHealth.mockResolvedValue({ status: 'ok', version: '3.3.0', ingestion: {
+      status, collection: { state, attention_required: true, attention_reasons: [reason, 'feed_silent'] },
+    } })
+    render(<App />)
+    await screen.findByRole('button', { name: 'Collection needs attention' })
+    expect(screen.queryByRole('button', { name: 'Feed silent' })).toBeNull()
+  })
+
   it('keeps normal pending processing neutral despite incomplete metadata', async () => {
     fetchHealth.mockResolvedValue({ status: 'ok', version: '3.3.0', ingestion: {
       status: 'fresh', state: 'pending', stats: { dropped: 0 }, batch: { pending: 12, inflight: 3 },
@@ -126,6 +157,19 @@ describe('collection status indicator', () => {
       expect(screen.queryByRole('button', { name: 'Processing recent events' })).toBeNull()
       expect(screen.getByRole('button', { name: 'System status' }).querySelector('span')).toHaveClass('bg-amber-400')
     })
+
+  it('keeps an active feed warning visible after earlier drops', async () => {
+    fetchHealth.mockResolvedValue({ status: 'ok', ingestion: {
+      status: 'fresh', stats: { dropped: 4 },
+      collection: { state: 'delayed', attention_required: true, attention_reasons: ['historical_loss', 'feed_silent'] },
+    } })
+    render(<App />)
+    expect(await screen.findByRole('button', { name: 'Feed silent' })).toHaveTextContent('Feed silent')
+    const status = screen.getByRole('button', { name: 'System status' })
+    expect(status).toHaveAttribute('title', expect.stringContaining('Check syslog forwarding'))
+    fireEvent.click(status)
+    expect(screen.getByRole('region', { name: 'System status details' })).toHaveTextContent('Session drops4')
+  })
 
   it('shows an amber loss indicator even when the API and database are reachable', async () => {
     fetchHealth.mockResolvedValue({ status: 'ok', version: '3.3.0', ingestion: { stats: { dropped: 4 } } })

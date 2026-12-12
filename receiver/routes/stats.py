@@ -14,7 +14,7 @@ from db import get_config, get_wan_ips_from_config
 from dashboard_queries import (overview_query, overview_result, series_query,
                                series_result, dashboard_relation)
 from dashboard_source import choose_dashboard_source
-from dashboard_summary import incremental_summary
+from dashboard_summary import incremental_summary, raw_summary
 from request_work import phase, RequestGone
 from flow_queries import FlowScope
 from deps import get_conn, put_conn, enricher_db
@@ -276,6 +276,23 @@ def _query_timeseries(cur, cutoff, bucket, scope=None, *, source='logs'):
     return series_result(rows)
 
 
+def _chart_response(cur, cutoff, bucket, scope, source, shared, bounds):
+    logs_over_time, traffic_by_action = (
+        shared[1] if shared is not None else
+        _query_timeseries(cur, cutoff, bucket, scope=scope, source=source))
+    result = {
+        'logs_over_time': logs_over_time,
+        'logs_per_hour': logs_over_time,  # backward-compat alias
+        'traffic_by_action': traffic_by_action,
+        'bucket': bucket,
+    }
+    if bounds:
+        result['time_from'] = cutoff.isoformat()
+        if bucket in ('day', 'week', 'month'):
+            result['period_ends'] = _period_ends(cur, bucket, logs_over_time)
+    return result
+
+
 # Reuse the same exact tier queries for legacy clients. Parallel scans of the
 # same wide window compete for storage; reducing passes also helps ingestion.
 @router.get("/api/stats")
@@ -292,7 +309,7 @@ def get_stats(
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            source, scope = choose_dashboard_source(cur, cutoff, exclude_groups)
+            source, scope = choose_dashboard_source(cur, cutoff, exclude_groups, multi_query=True)
             shared = incremental_summary(cur, cutoff, bucket, scope, source)
             summary = (shared[0] if shared is not None else
                        _query_overview(cur, cutoff, scope if exclude_groups else None, source=source))
@@ -320,10 +337,12 @@ def get_stats_overview(
     time_range: str = Query("24h", description="1h,6h,24h,7d,30d,60d"),
     exclude_groups: Optional[str] = None,
     bounds: bool = False,
+    include_charts: bool = False,
 ):
-    """Lightweight traffic overview: total, allowed, blocked, threats, direction breakdown.
+    """Traffic overview with optional charts from the same snapshot.
 
     Visibility totals cover the same time window before view exclusions.
+    The dashboard can request both tiers without waiting for top rankings.
     """
     cutoff = parse_time_range(time_range)
     if not cutoff:
@@ -333,18 +352,20 @@ def get_stats_overview(
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            source, scope = choose_dashboard_source(cur, cutoff, exclude_groups)
-            shared = incremental_summary(cur, cutoff, _chart_bucket(time_range), scope, source)
+            source, scope = choose_dashboard_source(cur, cutoff, exclude_groups, multi_query=include_charts)
+            bucket = _chart_bucket(time_range)
+            shared = (raw_summary(cur, cutoff, bucket, scope) if include_charts and source == 'logs'
+                      else incremental_summary(cur, cutoff, bucket, scope, source))
             summary = (shared[0] if shared is not None else
                        _query_overview(cur, cutoff, scope if exclude_groups else None, source=source))
-
+            result = {'time_range': time_range, **summary}
+            if bounds:
+                result['time_from'] = cutoff.isoformat()
+            if include_charts:
+                result['charts'] = _chart_response(cur, cutoff, bucket, scope, source, shared, bounds)
         with phase('commit'):
             conn.commit()
-        return {
-            **({'time_from': cutoff.isoformat()} if bounds else {}),
-            'time_range': time_range,
-            **summary,
-        }
+        return result
     except Exception as e:
         conn.rollback()
         logger.exception("Error fetching stats overview")
@@ -367,7 +388,7 @@ def get_stats_tables(
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            source, scope = choose_dashboard_source(cur, cutoff, exclude_groups)
+            source, scope = choose_dashboard_source(cur, cutoff, exclude_groups, multi_query=True)
             result = _query_dashboard_tables(cur, cutoff, scope=scope, source=source)
         with phase('commit'):
             conn.commit()
@@ -401,22 +422,10 @@ def get_stats_charts(
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             source, scope = choose_dashboard_source(cur, cutoff, exclude_groups)
             shared = incremental_summary(cur, cutoff, bucket, scope, source, stage='stats_charts')
-            logs_over_time, traffic_by_action = (
-                shared[1] if shared is not None else
-                _query_timeseries(cur, cutoff, bucket, scope=scope, source=source))
-
-            limits = {'time_from': cutoff.isoformat()} if bounds else {}
-            if bounds and bucket in ('day', 'week', 'month'):
-                limits['period_ends'] = _period_ends(cur, bucket, logs_over_time)
+            result = _chart_response(cur, cutoff, bucket, scope, source, shared, bounds)
         with phase('commit'):
             conn.commit()
-        return {
-            **limits,
-            'logs_over_time': logs_over_time,
-            'logs_per_hour': logs_over_time,  # backward-compat alias
-            'traffic_by_action': traffic_by_action,
-            'bucket': bucket,
-        }
+        return result
     except Exception as e:
         conn.rollback()
         logger.exception("Error fetching stats charts")

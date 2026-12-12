@@ -1,7 +1,7 @@
 name: unifi-insights-gzeon
 services:
   insights:
-    image: ${INSIGHTS_IMAGE:-ghcr.io/gzeoneth/unifi-insights-plus:3.7.2-gzeon.18}
+    image: ${INSIGHTS_IMAGE:-ghcr.io/gzeoneth/unifi-insights-plus:3.7.2-gzeon.19}
     pull_policy: ${INSIGHTS_PULL_POLICY:-missing}
     restart: unless-stopped
     # Allow the workers to drain and PostgreSQL to checkpoint before a forced exit.
@@ -15,6 +15,9 @@ services:
       INGEST_SPOOL_PATH: /var/lib/unifi-log-insight/ingest/retry.sqlite3
       INGEST_STATUS_PATH: /dev/shm/unifi-log-insight/receiver-health.json
       INGEST_QUEUE_CAPACITY: '${INGEST_QUEUE_CAPACITY:-16384}'
+      INGEST_EXPECTED_GATEWAYS: '${INGEST_EXPECTED_GATEWAYS:-}'
+      INGEST_FEED_TIMEOUT_SECONDS: '${INGEST_FEED_TIMEOUT_SECONDS:-60}'
+      INGEST_FEED_GRACE_SECONDS: '${INGEST_FEED_GRACE_SECONDS:-120}'
       INGEST_BATCH_SIZE: '${INGEST_BATCH_SIZE:-200}'
       INGEST_FLUSH_INTERVAL_SECONDS: '${INGEST_FLUSH_INTERVAL_SECONDS:-1.0}'
       INGEST_DELIVERY_BATCH_SIZE: '${INGEST_DELIVERY_BATCH_SIZE:-1000}'

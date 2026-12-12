@@ -51,23 +51,27 @@ function SystemStatus({ health, failed, onOperations, onPerformance }) {
   const paused = abuse?.paused_until * 1000 > Date.now()
   const reset = Number(abuse?.reset_at) > 1e9 ? Number(abuse.reset_at) * 1000 : abuse?.reset_at
   const unavailable = failed || (health && health.status !== 'ok')
+  const feed = unavailable || ['error', 'stalled', 'unknown'].includes(collection.receiverState) ? null : collection.feedAlerts[0]
   const title = unavailable ? 'API/database health check failed.'
     : !health ? 'Checking system status…'
+    : feed ? feed.detail
     : drops > 0 ? 'Known collection loss was reported during this receiver session. This does not establish a current outage.'
     : collection.attentionRequired ? 'Collection needs attention. Open Operations for details.'
     : 'API/database reachable. This does not confirm complete log collection.'
   const indicator = unavailable ? 'bg-red-400' : !health ? 'bg-gray-400'
     : collection.attentionRequired ? 'bg-amber-400' : 'bg-emerald-400'
-  const notice = drops > 0 ? `Collection loss: ${drops.toLocaleString()}`
+  const notice = feed ? feed.label
+    : drops > 0 ? `Collection loss: ${drops.toLocaleString()}`
     : collection.attentionRequired ? 'Collection needs attention'
     : collection.processing ? 'Processing recent events' : null
   const openOperations = () => { setOpen(false); onOperations() }
 
   return <>
+    <span className="sr-only" aria-live="polite">{feed?.detail}</span>
     {notice && <button type="button" onClick={openOperations} aria-label={notice} title={notice}
       className={collection.attentionRequired ? 'collector-alert text-amber-300' : 'collector-processing'}>
-      {collection.attentionRequired ? <TriangleAlert size={16} /> : <Activity size={15} />}
-      <span>{drops > 0 ? `${drops.toLocaleString()} dropped` : collection.processing && !collection.attentionRequired ? 'Processing' : 'Check receiver'}</span>
+      {collection.attentionRequired ? <TriangleAlert size={16} aria-hidden="true" /> : <Activity size={15} aria-hidden="true" />}
+      <span>{feed ? feed.label : drops > 0 ? `${drops.toLocaleString()} dropped` : collection.processing && !collection.attentionRequired ? 'Processing' : 'Check receiver'}</span>
     </button>}
     <div ref={ref} className="status-menu" onKeyDown={e => {
       if (e.key === 'Escape' && open) { setOpen(false); toggle.current.focus() }
@@ -85,6 +89,7 @@ function SystemStatus({ health, failed, onOperations, onPerformance }) {
           <dl className="status-list">
             <div><dt>API &amp; database</dt><dd>{unavailable ? 'Unavailable' : 'Reachable'}</dd></div>
             <div><dt>Receiver</dt><dd className="capitalize">{failed ? 'Unknown' : collection.receiverState}</dd></div>
+            {feed && <div><dt>Gateway feeds</dt><dd className="text-amber-300">{feed.label}</dd></div>}
             {drops > 0 && <div><dt>Session drops</dt><dd className="text-amber-300">{drops.toLocaleString()}</dd></div>}
             <div><dt>Estimated logs</dt><dd>{health.total_logs?.toLocaleString() ?? '—'}</dd></div>
             <div><dt>AbuseIPDB used</dt><dd>{paused ? 'Paused' : abuse?.limit != null && abuse?.remaining != null

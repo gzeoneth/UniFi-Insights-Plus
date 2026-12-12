@@ -10,6 +10,14 @@ Pausing Log Stream stops its automatic row requests. Hidden tabs also suspend po
 
 API and MCP callers retain exact counts and offset pagination by default. Opt into `count_mode=none` and `pagination=cursor` for timestamp browsing. Use `next_cursor` to advance and `page_cursor` to repeat or count the current page, keeping the original filters. `total`, `pages` and `view_counts` are null when counts are skipped. `timings.query_ms` measures page-query work. `timings.count_ms` measures the optional count. The first cursor boundary is part of the count when one was requested and part of the page query otherwise. Neither includes HTTP transit or serialization.
 
+## Dashboard refresh in .19
+
+The Dashboard now uses three requests for a full uncached refresh. Overview and Charts arrive together, followed by Security and Tables. The browser caches the traffic pair together, verifies the cutoff and bucket total, and keeps the last consistent pair for the same filters if a refresh fails. A retry refreshes both. Security and rankings can reflect later commits. Security continues to ignore traffic exclusions.
+
+`GET /api/stats/overview?time_range=1h&include_charts=true&bounds=true` adds a nested `charts` object with the same fields as the standalone charts endpoint. The paired response uses one cutoff and one read-only PostgreSQL snapshot even when analytics are disabled or a filter requires raw messages. Eligible requests reuse the same incremental counts for both outputs. Raw queries normally group visible and hidden events in one scan and evaluate exclusions once. If the result exceeds 8,192 groups, the API falls back to separate exact aggregates in the same snapshot. Metrics wait for the chart data. The standalone routes and the legacy combined endpoint keep their existing defaults and resolutions. Ship the UI and API together.
+
+See [validation and timings](fork-validation.md#collector-freshness-372-gzeon19) for local results.
+
 ## Investigating events in .17
 
 Use the search icon or Ctrl+K (⌘K on Mac) to open Quick actions. Type an IPv4 or IPv6 address or CIDR prefix to search both endpoints. Press / outside an editor to focus the raw message search. Opening the menu does not issue a data request.
@@ -74,7 +82,7 @@ Flow View has the same advanced include/exclude conditions as Log Stream. For ex
 
 Flow panels serialize changes, defer endpoint aggregation until the matching graph query finishes, and reuse identical results for at most 30 seconds. Manual Refresh bypasses the cache. The cache key includes advanced conditions and view exclusions. A changed filter cannot display data from the previous scope as a current result.
 
-Dashboard tiers, Security and Threat Map serialize their own requests across filter changes and stop starting work while the tab is hidden. Each Dashboard shares one queue for Overview, Charts, Security and Tables, including background refreshes. Cache hits can render immediately. Uncached reads run in display order. An aborted active fetch retains its queue slot until the underlying operation settles. Obsolete queued jobs are removed. The API admission limit also bounds expensive reads across panels and clients. Old-scope responses are discarded. Map failures show an error and a Retry button; an unsuccessful new filter cannot leave old-scope points on the map.
+Dashboard tiers, Security and Threat Map serialize their own requests across filter changes and stop starting work while the tab is hidden. Each Dashboard shares one queue for the paired Overview and Charts, Security and Tables, including background refreshes. Cache hits can render immediately. Uncached reads run in display order. An aborted active fetch retains its queue slot until the underlying operation settles. Obsolete queued jobs are removed. The API admission limit also bounds expensive reads across panels and clients. Old-scope responses are discarded. Map failures show an error and a Retry button; an unsuccessful new filter cannot leave old-scope points on the map.
 
 Map and chart dependencies load when their panels are opened. Their loading placeholders no longer import those dependencies into the initial bundle.
 
@@ -137,7 +145,7 @@ Version `.9` also permits unrelated cold GeoIP lookups to run concurrently. In `
 
 ## Health
 
-The database-independent `/api/health/ingest` snapshot includes rolling rates, queue/spool age, producer and delivery worker state, batch settings and stage timings. Older snapshots report unavailable new metrics as unknown. Stale snapshots do not claim a current throughput rate.
+The database-independent `/api/health/ingest` snapshot includes rolling rates, queue/spool age, producer and delivery worker state, batch settings and stage timings. Older snapshots report unavailable new metrics as unknown. Stale snapshots do not claim a current throughput rate. [Feed health](feed-health.md) also tracks packet arrival, parsed firewall messages and stored event time. A quiet sender can trigger a warning even with an empty backlog.
 
 The Collection Health panel polls receiver metrics independently every ten seconds and the database summary every minute. A pending database request cannot hide a completed receiver snapshot or stop its next refresh. Manual refresh still works for the receiver while the database request is pending, without starting another database request.
 

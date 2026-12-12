@@ -3,6 +3,8 @@
 import math
 import time
 
+from feed_health import FEED_ALERTS
+
 
 def _mapping(value):
     return value if isinstance(value, dict) else {}
@@ -129,12 +131,22 @@ def collection_state(snapshot, now=None):
         capacity = _number(queue.get('capacity'))
         if capacity and queue_depth >= 0.8 * capacity:
             flag('queue_pressure')
+        # Keep feed freshness independent of process liveness. Do not restart
+        # a healthy collector just because one of its senders is silent.
+        feeds = _mapping(snapshot.get('feeds'))
+        if feeds.get('mode') == 'invalid':
+            flag('feed_config')
+        for feed in feeds.get('sources', []):
+            reason = FEED_ALERTS.get(feed.get('state'))
+            if reason and reason not in attention:
+                flag(reason)
 
     if status != 'fresh':
         state = 'unknown'
     elif any(reason in attention for reason in ('worker_error', 'storage_error', 'worker_stalled')):
         state = 'error'
-    elif any(reason in attention for reason in ('backlog_lag', 'queue_pressure', 'delivery_retry')):
+    elif any(reason in attention for reason in ('backlog_lag', 'queue_pressure', 'delivery_retry',
+                                               'feed_config', *FEED_ALERTS.values())):
         state = 'delayed'
     elif 'historical_loss' in attention:
         state = 'loss'

@@ -26,10 +26,9 @@ const FlowView = React.lazy(() => import('./components/FlowView'))
 const QuickActions = React.lazy(() => import('./components/QuickActions'))
 const fetchStatusHealth = ({ summary }, options) => fetchHealth({ ...options, summary })
 const releaseNotes = [
-  'Save space with lossless compression in the durable retry queue.',
-  'Adapt database delivery to slower writes while continuing to save incoming events.',
-  'Review commit times, estimated WAL and retry compression in Operations → Health.',
-  'When grouping is enabled for selected permits, open a grouped row to see its count and time range.',
+  'Check for silent feeds and delayed events in Operations → Health.',
+  'Compare packet arrival times with the newest stored firewall event for each configured gateway.',
+  'Dashboard totals and charts now refresh together from the same database snapshot.',
 ].join('\n')
 
 function LoadingSplash() {

@@ -2,6 +2,28 @@
 
 The changes were tested against the upstream v3.7.2 base using synthetic events and disposable local databases. No live collector, gateway or production database was modified for these checks.
 
+## Collector freshness, 3.7.2-gzeon.19
+
+### Dashboard measurements
+
+Two sequential requests for Overview and Charts were compared with [one paired request](performance.md#dashboard-refresh-in-19) on the same .19 image. The isolated AMD64 container had two CPUs, 3 GiB of memory and embedded PostgreSQL 16. Each case used 100,000 synthetic firewall rows spanning 20 hours inside a 24-hour window. Both paths were warmed up, then timed ten times each in alternating order. All reported totals and bucket sums matched the input count.
+
+| Query path | Split elapsed | Paired elapsed | Split SQL | Paired SQL |
+| --- | ---: | ---: | ---: | ---: |
+| Analytics off, no exclusions | 63.03 ms | 25.59 ms | 55.06 ms | 21.39 ms |
+| Raw text exclusion with no matches | 144.10 ms | 59.39 ms | 135.49 ms | 54.83 ms |
+| Warm incremental aggregates | 9.69 ms | 4.96 ms | 0.51 ms | 0.25 ms |
+
+Elapsed medians cover authenticated loopback HTTPS through JSON decoding. SQL medians use the instrumented `query` duration from `Server-Timing` summed across requests in each sample. Setup and analytics validation have separate timings. These results exclude browser rendering, rankings, Security and ongoing ingestion. Data distribution and cold storage costs can change the outcome.
+
+The raw query matched the two standalone aggregates for six bucket widths, including mixed actions, NULLs, raw filters, protected events and repeated local hours. Tests forced a fallback with a small group limit, then committed additional events on another connection between reads. Both the paired response and the legacy combined response kept a consistent snapshot with projected data, disabled or missing analytics, and exclusions requiring raw messages. New events appeared at the next refresh.
+
+### Feed and release checks
+
+- A simulated 44-minute silence triggered [feed attention](feed-health.md) while the workers stayed ready. Tests covered startup grace, unrelated senders, old replay, partial commits, rejected rows, clock skew, stale snapshots and recovery.
+- Two synthetic UDP senders exercised the packaged app. With a 12-second test timeout, one stayed current while the other stopped. The header summary flagged the silent feed, then cleared on recovery. The maximum completed gap remained visible. Certificate-verified HTTPS, login, filtered event retrieval, CSV export, dashboard boundaries and retention of all twelve grouping-test events across a clean restart passed.
+- 1,967 backend tests passed with a disposable PostgreSQL 16 database. The separate embedded profile test passed in the AMD64 image. All 485 UI tests passed. Initial JavaScript and CSS totaled 117,857 gzip bytes. Browser checks used synthetic responses at widths from 320 to 1,440 pixels and covered a silent feed, dashboard refresh, errors and retry.
+
 ## Ingestion writes, 3.7.2-gzeon.18
 
 The [write settings and rollback guide](ingest-writes.md) explains scope and recovery. The following local measurements use synthetic inputs.

@@ -4,6 +4,7 @@ import os
 
 import pytest
 
+import dashboard_summary
 from dashboard_queries import (overview_query, overview_result, series_query,
                                series_result, zone_query)
 from field_filters import append_exclusions
@@ -121,6 +122,46 @@ def test_short_charts_align_to_fixed_boundaries_and_respect_cutoff(pg_dashboard,
     assert totals == [{'period': start.isoformat(), 'count': 2},
                       {'period': (start + timedelta(minutes=minutes)).isoformat(), 'count': 1}]
     assert [row['allow'] for row in actions] == [2, 1]
+
+
+@pytest.mark.parametrize('bucket', ['5m', '15m', 'hour', 'day', 'week', 'month'])
+@pytest.mark.parametrize('excluded', [False, True])
+def test_raw_summary_matches_separate_queries(pg_dashboard, bucket, excluded):
+    # Mix a raw-only filter with a rule exclusion that must retain IPS events.
+    groups = GROUPS + [{'conditions': [
+        {'field': 'search', 'operator': 'include', 'value': 'sample_log'},
+        {'field': 'log_type', 'operator': 'include', 'value': 'dns'}]}] if excluded else None
+    scope = append_exclusions('timestamp >= %s', [CUTOFF], groups)
+    with pg_dashboard.cursor() as cur:
+        cur.execute("SET LOCAL TIME ZONE 'America/New_York'")
+        cur.execute("UPDATE logs SET raw_log='sample_log' WHERE rule_action='block'")
+        # Exercise an exact lower bound, a short bucket boundary and both
+        # occurrences of the same local hour at the end of daylight saving.
+        cur.executemany("""INSERT INTO logs(timestamp, log_type, rule_action)
+                           VALUES (%s, 'firewall', 'allow')""", [
+            (CUTOFF - timedelta(microseconds=1),), (CUTOFF,), (CUTOFF + timedelta(minutes=5),),
+            (datetime(2026, 11, 1, 5, 10, tzinfo=timezone.utc),),
+            (datetime(2026, 11, 1, 6, 10, tzinfo=timezone.utc),),
+        ])
+        expected = overview_result(fetch(pg_dashboard, *overview_query(CUTOFF, scope if excluded else None)))
+        series = series_result(fetch(pg_dashboard, *series_query(bucket, scope)))
+        assert expected['view_counts']['hidden'] == (6 if excluded else 0)
+        assert dashboard_summary.raw_summary(cur, CUTOFF, bucket, scope) == (expected, series)
+
+
+def test_raw_summary_group_limit_falls_back_without_partial_totals(pg_dashboard, monkeypatch):
+    monkeypatch.setattr(dashboard_summary, '_MAX_GROUPS', 2)
+    with pg_dashboard.cursor() as cur:
+        # The final two periods contain only unknown and NULL actions.
+        for hour in (17, 15, 14):
+            cutoff = CUTOFF + timedelta(hours=hour)
+            scope = append_exclusions('timestamp >= %s', [cutoff], None)
+            actual = dashboard_summary.raw_summary(cur, cutoff, 'hour', scope)
+            if hour == 14:
+                assert actual is None
+            else:
+                assert actual == (overview_result(fetch(pg_dashboard, *overview_query(cutoff))),
+                                  series_result(fetch(pg_dashboard, *series_query('hour', scope))))
 
 
 @pytest.mark.parametrize('excluded', [False, True])

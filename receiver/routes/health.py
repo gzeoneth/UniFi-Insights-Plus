@@ -15,6 +15,7 @@ from db import Database, is_external_db, read_health_snapshot
 from enrichment import get_abuseipdb_stats
 from ingest_health import collection_state, receiver_state
 from ingest_runtime import status_path
+from feed_health import public_feeds
 from deps import get_conn, put_conn, APP_VERSION
 
 logger = logging.getLogger('api.health')
@@ -213,6 +214,8 @@ def read_ingest_health():
         for field in ('stored_rows', 'ack_pending_rows', 'ack_pending_bytes', 'ack_pending_age_seconds'):
             snapshot['spool'][field] = _number(spool.get(field)) if isinstance(spool, dict) else None
         _performance_snapshot(raw, snapshot, now)
+        if 'feeds' in raw:
+            snapshot['feeds'] = public_feeds(raw['feeds'], elapsed=age, fresh=snapshot['status'] == 'fresh')
         providers = raw.get('providers')
         providers = providers if isinstance(providers, dict) else {}
         snapshot['providers'] = {}

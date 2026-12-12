@@ -1,3 +1,10 @@
+const FEED_ALERTS = {
+  feed_config: { label: 'Invalid feed settings', detail: 'Feed monitoring needs a valid configuration.' },
+  feed_silent: { label: 'Feed silent', detail: 'No recent UDP packets on a feed. Check syslog forwarding.' },
+  feed_no_firewall: { label: 'No firewall logs', detail: 'Packets are arriving without recent firewall events. Check gateway logging and parsing.' },
+  feed_delayed: { label: 'Feed delayed', detail: 'Stored events lag behind incoming firewall packets. Check delivery and the gateway clock.' },
+}
+
 // Presentation is shared by the header and health panel. New receivers classify
 // attention separately from pending work; the fallback supports older snapshots.
 export function collectionStatus(ingestion) {
@@ -26,6 +33,9 @@ export function collectionStatus(ingestion) {
     else if (ingestion?.state === 'unknown') reasons.add('unavailable_snapshot')
   }
   if (historicalLoss) reasons.add('historical_loss')
+  const feedAlerts = ingestion?.status === 'fresh'
+    ? Object.entries(FEED_ALERTS).filter(([reason]) => reasons.has(reason)).map(([, alert]) => alert)
+    : []
   const attentionRequired = Boolean(collection.attention_required || reasons.size)
   const processing = collection.state === 'processing' || (!attentionRequired && (pending > 0 || ingestion?.state === 'pending'))
   const activeReasons = [...reasons].filter(reason => reason !== 'historical_loss')
@@ -35,8 +45,8 @@ export function collectionStatus(ingestion) {
   if (!collection.state || collection.state === 'loss') {
     if (activeReasons.some(reason => ['stale_snapshot', 'unavailable_snapshot'].includes(reason))) receiverState = 'unknown'
     else if (activeReasons.some(reason => ['worker_error', 'storage_error', 'worker_stalled'].includes(reason))) receiverState = 'error'
-    else if (activeReasons.some(reason => ['backlog_lag', 'queue_pressure', 'delivery_retry'].includes(reason))) receiverState = 'delayed'
+    else if (feedAlerts.length || activeReasons.some(reason => ['backlog_lag', 'queue_pressure', 'delivery_retry'].includes(reason))) receiverState = 'delayed'
   }
 
-  return { attentionRequired, processing, historicalLoss, activeReasons, receiverState }
+  return { attentionRequired, processing, historicalLoss, activeReasons, receiverState, feedAlerts }
 }

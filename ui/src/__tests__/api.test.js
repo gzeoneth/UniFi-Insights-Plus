@@ -150,6 +150,20 @@ function mockErrorResponse(status) {
 }
 
 describe('fetchStatsOverview', () => {
+  it('requests one bounded snapshot and keeps transport options out of the query', async () => {
+    const snapshot = { total: 0, charts: { logs_over_time: [], traffic_by_action: [] } }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => snapshot }))
+    const { signal } = new AbortController()
+    const result = await fetchStatsOverview('1h', { include_charts: true }, { bounds: true, signal })
+    expect(fetch).toHaveBeenCalledOnce()
+    const [url, options] = fetch.mock.calls[0]
+    const request = new URL(url, 'https://example.test')
+    expect(request.pathname).toBe('/api/stats/overview')
+    expect(Object.fromEntries(request.searchParams)).toEqual({ time_range: '1h', include_charts: 'true', bounds: 'true' })
+    expect(options).toEqual({ credentials: 'include', signal })
+    expect(result).toEqual(snapshot)
+  })
+
   it('calls /api/stats/overview with time_range', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,

@@ -37,22 +37,29 @@ def projection_scope(cutoff, exclude_groups):
                              security_predicates=PROJECTED_SECURITY)
 
 
-def choose_dashboard_source(cur, cutoff, exclude_groups):
+# Acquire the table lock before taking a snapshot. A concurrent TRUNCATE
+# can otherwise make an old snapshot appear empty on its first table read.
+_SNAPSHOT = """SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+               LOCK TABLE logs IN ACCESS SHARE MODE"""
+
+
+def choose_dashboard_source(cur, cutoff, exclude_groups, *, multi_query=False):
     """Return a trusted relation and scope; missing/older stores fail to raw.
 
-    Read coverage and events in one repeatable-read transaction. An insert,
-    enrichment update, retention pass or TRUNCATE cannot become visible on
-    only one side of the raw/projection readiness decision.
+    Multi-query responses and projection readiness checks must each see a
+    single event history, even when analytics are disabled or unavailable.
+    A single raw SELECT already has its own statement snapshot.
     """
     raw_scope = append_exclusions('timestamp >= %s', [cutoff], exclude_groups)
     if not enabled() or not projection_eligible(exclude_groups):
+        if multi_query:
+            with phase('db_setup'):
+                cur.execute(_SNAPSHOT)
         return 'logs', raw_scope
     with phase('analytics_setup'):
-        # Send the static setup commands together. TRUNCATE is not MVCC-safe:
-        # lock logs before the optional store and before any snapshot read.
-        cur.execute("""SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
-                       LOCK TABLE logs IN ACCESS SHARE MODE;
-                       SAVEPOINT dashboard_store_probe""")
+        # Keep the snapshot and logs lock outside the savepoint so a failed
+        # probe can fall back to raw queries in the same transaction.
+        cur.execute(_SNAPSHOT + '; SAVEPOINT dashboard_store_probe')
         try:
             # Repair/re-enable can clear only the derived relation while
             # ordinary writes continue. Lock it before the first snapshot

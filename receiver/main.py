@@ -33,6 +33,7 @@ from enrichment import Enricher
 from ingest_queue import RetrySpool, positive_env
 from ingest_metrics import IngestMetrics, bounded_seconds_env
 from ingest_health import collection_state
+from feed_health import FeedMonitor
 from write_metrics import DeliveryWindow, WriteMetrics
 from event_rollup import EventRollup
 from ingest_runtime import DEFAULT_QUEUE_CAPACITY, status_path
@@ -141,6 +142,7 @@ class SyslogReceiver:
         self._delivery_batch_deadline = None
         self._metrics = IngestMetrics()
         self._writes = WriteMetrics()
+        self._feeds = FeedMonitor()
         self._delivery_window = DeliveryWindow()
         self._rollup = EventRollup.from_env()
         self.last_flush = time.monotonic()
@@ -218,6 +220,7 @@ class SyslogReceiver:
     def _accept_datagram(self, data, addr):
         """The entire socket hot path: bounded nonblocking memory enqueue."""
         self.last_receive_time = time.time()
+        self._feeds.received(addr, self.last_receive_time)
         self._count('received')
         try:
             self.queue.put_nowait((data, addr, self.last_receive_time))
@@ -235,6 +238,7 @@ class SyslogReceiver:
         logger.info("UDP socket SO_RCVBUF: requested=1048576, actual=%d",
                     self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
         self.sock.bind(('::', SYSLOG_PORT))
+        self._feeds.started = time.monotonic()
         self.sock.settimeout(1.0)
         self.running = True
         self._start_workers()
@@ -306,14 +310,14 @@ class SyslogReceiver:
                 if self._shutdown_deadline is not None and time.monotonic() >= self._shutdown_deadline:
                     break
                 try:
-                    data, addr, _received_at = self.queue.get(timeout=0.1)
+                    data, addr, received_at = self.queue.get(timeout=0.1)
                 except queue.Empty:
                     pass
                 else:
                     try:
                         self._processing_rows = 1
                         with self._worker_phase('producer', 'parse_enrich'):
-                            self._handle_message(data, addr, count_received=False)
+                            self._handle_message(data, addr, count_received=False, received_at=received_at)
                     finally:
                         self._processing_rows = 0
                         self.queue.task_done()
@@ -409,10 +413,13 @@ class SyslogReceiver:
         self._write_status()
         logger.info("Syslog receiver stopped. Stats: %s", self.stats)
 
-    def _handle_message(self, data: bytes, addr: tuple, count_received=True):
+    def _handle_message(self, data: bytes, addr: tuple, count_received=True, received_at=None):
         """Parse and apply local/cached enrichment on the ingestion worker."""
+        if received_at is None:
+            received_at = time.time()
         if count_received:
             self._count('received')
+            self._feeds.received(addr, received_at)
         raw_log = data.decode('utf-8', errors='replace').strip()
         if not raw_log:
             return
@@ -440,6 +447,7 @@ class SyslogReceiver:
                 self._warn_rate_limited('enrich_exceptions', addr, raw_log)
             finally:
                 self._metrics.observe('enrich', started)
+            self._feeds.parsed(addr, received_at, parsed)
             parsed['ingest_id'] = str(uuid.uuid4())
             if not self.batch:
                 self._batch_started_at = time.monotonic()
@@ -609,6 +617,12 @@ class SyslogReceiver:
                                  "Database insert failed; %d rows remain in durable spool", len(rows), exc_info=True)
         finally:
             self._metrics.observe('db_insert', started)
+        if len(retryable) < len(rows):
+            # Diagnostics cannot hold an otherwise acknowledged batch hostage.
+            try:
+                self._feeds.committed(rows, result)
+            except Exception:
+                rate_limited_warning(logger, 'receiver.feed_stats', 'Could not update firewall feed ages')
         self._delivery_window.observe(
             commit_ms, partial=len(rows) < self.effective_delivery_batch_size,
             failed=bool(retryable or rejected or retrying or db_seconds >= 10))
@@ -670,6 +684,7 @@ class SyslogReceiver:
         batch_started = self._batch_started_at
         snapshot = {
             'providers': providers,
+            'feeds': self._feeds.snapshot(),
             'enrichment': enrichment,
             'schema_version': 1, 'updated_at': time.time(), 'running': self.running,
             'worker_alive': bool(self._worker and self._worker.is_alive()),
@@ -697,6 +712,8 @@ class SyslogReceiver:
         return snapshot
 
     def _write_status(self):
+        snapshot = self.health_snapshot()
+        self._feeds.log_changes(snapshot['feeds'])
         if not self._status_path:
             return
         temp_path = None
@@ -705,7 +722,7 @@ class SyslogReceiver:
             os.makedirs(directory, exist_ok=True)
             fd, temp_path = tempfile.mkstemp(prefix='.receiver-health-', dir=directory)
             with os.fdopen(fd, 'w') as stream:
-                json.dump(self.health_snapshot(), stream, separators=(',', ':'))
+                json.dump(snapshot, stream, separators=(',', ':'))
                 stream.flush()
             os.chmod(temp_path, 0o644)
             os.replace(temp_path, self._status_path)
@@ -739,10 +756,6 @@ class SyslogReceiver:
 
         # Surface suppressed counts of rate-limited warnings after a burst ends
         flush_suppressed()
-
-        # Warn if no packets received for a long time (gateway may have stopped sending)
-        if self.last_receive_time and silence > 30:
-            logger.warning("No UDP packets received for %.0fs — gateway may have stopped sending or port is unreachable", silence)
 
 
 # ── Network identity gate ────────────────────────────────────────────────────

@@ -86,6 +86,84 @@ describe('Dashboard acceleration readiness', () => {
   })
 })
 
+describe('Feed freshness', () => {
+  const sources = [
+    { slot: 1, state: 'healthy', packet_age_seconds: 0.5, firewall_age_seconds: 1, stored_age_seconds: 3 },
+    { slot: 2, state: 'silent', packet_age_seconds: 90, firewall_age_seconds: 120, stored_age_seconds: null },
+  ]
+  const feeds = { mode: 'configured', timeout_seconds: 60, grace_seconds: 120, sources }
+  function respond(overrides) {
+    apiFetch.mockImplementation(url => Promise.resolve(url.endsWith('/ingest')
+      ? { ...ingestion, stats: {}, feeds, ...overrides } : {}))
+  }
+
+  it('shows arrival and event ages by slot, preserves session drops and clears alerts after recovery', async () => {
+    respond({ stats: { dropped: 4 }, collection: { state: 'delayed', attention_reasons: ['feed_silent'] } })
+    render(<CollectionHealth />)
+    const panel = await screen.findByRole('region', { name: 'Feed freshness' })
+    expect(panel).toHaveTextContent('Alert after 60 s · Startup grace 120 s')
+    const [current, silent] = within(panel).getAllByRole('listitem')
+    expect(current).toHaveTextContent('Gateway 1')
+    expect(current).toHaveTextContent('Current')
+    expect(current).toHaveTextContent('Just now')
+    expect(silent).toHaveTextContent('Gateway 2')
+    expect(silent).toHaveTextContent('No recent UDP')
+    expect(within(silent).getAllByRole('definition').map(node => node.textContent))
+      .toEqual(['1m ago', '2m ago', 'Not seen'])
+    expect(screen.getByText(/Check syslog forwarding/)).toHaveAttribute('role', 'alert')
+    expect(screen.getByText(/4 dropped rows/)).toBeTruthy()
+    expect(apiFetch).toHaveBeenCalledTimes(2)
+
+    respond({ feeds: { ...feeds, mode: 'all', sources: [sources[0]] } })
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh health' }))
+    await screen.findByText('All sources')
+    expect(screen.queryByText(/Check syslog forwarding/)).toBeNull()
+    expect(screen.queryByText(/Gateway 1/)).toBeNull()
+  })
+
+  it.each([['disabled', 'Feed monitoring is off'], ['invalid', 'Check the expected gateways']])(
+    'explains %s feed monitoring without showing old measurements', async (mode, message) => {
+      respond({ feeds: { ...feeds, mode } })
+      render(<CollectionHealth />)
+      const panel = await screen.findByLabelText('Feed freshness')
+      expect(panel).toHaveTextContent(message)
+      expect(within(panel).queryByRole('listitem')).toBeNull()
+    })
+
+  it('shows completed firewall gaps without raising a new attention warning', async () => {
+    respond({ feeds: { ...feeds, sources: [
+      { ...sources[0], max_firewall_gap_seconds: 35.44 },
+      { slot: 2, state: 'waiting', max_firewall_gap_seconds: null },
+    ] } })
+    render(<CollectionHealth />)
+    const panel = await screen.findByLabelText('Feed freshness')
+    expect(panel).toHaveTextContent('35.4 s')
+    expect(panel).toHaveTextContent('Not yet')
+    expect(panel).toHaveTextContent('longest interval between two firewall packets since receiver startup')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('uses only predefined status labels and valid slot numbers', async () => {
+    respond({ feeds: { ...feeds, sources: [
+      { slot: 1, state: 'waiting', address: '192.0.2.1' },
+      { slot: '192.0.2.2', state: 'gateway.example.test' },
+    ] } })
+    render(<CollectionHealth />)
+    const panel = await screen.findByLabelText('Feed freshness')
+    expect(panel).toHaveTextContent('Waiting')
+    expect(panel).toHaveTextContent('Unknown')
+    expect(panel).not.toHaveTextContent(/192\.0\.2|example\.test/)
+  })
+
+  it('hides stale feed measurements and stale diagnosis', async () => {
+    respond({ status: 'stale', collection: { state: 'unknown', attention_reasons: ['stale_snapshot', 'feed_silent'] } })
+    render(<CollectionHealth />)
+    await screen.findByText(/Receiver snapshot is stale/)
+    expect(screen.queryByLabelText('Feed freshness')).toBeNull()
+    expect(screen.queryByText(/Check syslog forwarding/)).toBeNull()
+  })
+})
+
 describe('CollectionHealth', () => {
   it('shows current write measurements from the existing receiver poll while PostgreSQL is unavailable', async () => {
     apiFetch.mockImplementation(url => url.endsWith('/ingest') ? Promise.resolve({

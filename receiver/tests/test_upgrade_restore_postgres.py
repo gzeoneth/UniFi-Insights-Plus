@@ -194,6 +194,7 @@ def test_actual_insert_counts_dedupe_across_pages_and_isolate_bad_rows(upgrade_c
              _row('valid after invalid')]
     isolated = db.insert_logs_batch(batch)
     assert (isolated.inserted, isolated.duplicates, isolated.dropped, isolated.retryable) == (2, 0, 4, [])
+    assert isolated.dropped_ingest_ids == [row['ingest_id'] for row in batch[1:-1]]
     with db.get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute('SELECT raw_log FROM logs WHERE ingest_id = ANY(%s::uuid[]) ORDER BY raw_log',

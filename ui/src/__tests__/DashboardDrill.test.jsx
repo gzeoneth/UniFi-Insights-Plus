@@ -141,17 +141,16 @@ describe('Dashboard chart controls', () => {
 describe('Dashboard log drill scopes', () => {
   it('uses the overview cutoff for each matching metric, type and direction', async () => {
     fetchStatsOverview.mockResolvedValue({
-      time_from: cutoff, total: 30, allowed: 20, blocked: 4, threats: 1,
+      time_from: cutoff, total: 38, allowed: 20, blocked: 4, threats: 1, charts: data,
       by_type: { dns: 2 }, by_direction: { inter_vlan: 5 },
     })
-    fetchStatsCharts.mockResolvedValue(data)
     fetchStatsTables.mockResolvedValue({})
     fetchSecuritySummary.mockResolvedValue({ ips_allowed: 0, top_signatures: [] })
     render(<Dashboard />)
     await screen.findByText('No ranked activity in this range')
-    for (const request of [fetchStatsOverview, fetchStatsCharts]) {
-      expect(request.mock.calls[0][2].bounds).toBe(true)
-    }
+    expect(fetchStatsOverview.mock.calls[0][1].include_charts).toBe(true)
+    expect(fetchStatsOverview.mock.calls[0][2].bounds).toBe(true)
+    expect(fetchStatsCharts).not.toHaveBeenCalled()
     for (const label of ['Total logs', 'Allowed', 'Blocked', 'IP reputation']) fireEvent.click(byName('View logs for ' + label))
     fireEvent.click(byName('DNS'))
     fireEvent.click(byName('Inter-VLAN'))

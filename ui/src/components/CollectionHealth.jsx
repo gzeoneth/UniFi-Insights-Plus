@@ -1,4 +1,4 @@
-import { Activity, ArrowRight, Database, HardDrive, RefreshCw, SlidersHorizontal } from 'lucide-react'
+import { Activity, ArrowRight, Database, HardDrive, Radio, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import useSerializedPoll from '../hooks/useSerializedPoll'
 import { apiFetch } from '../api'
 import { collectionStatus } from '../lib/collectionStatus'
@@ -50,6 +50,71 @@ function Metric({ label, value, detail, state, level }) {
     </dd>}
     {detail && <dd className="ops-note">{detail}</dd>}
   </div>
+}
+
+const FEED_STATES = {
+  waiting: ['Waiting', 'ops-active'],
+  healthy: ['Current', 'ops-good'],
+  silent: ['No recent UDP', 'ops-watch'],
+  no_firewall: ['No recent firewall logs', 'ops-watch'],
+  delayed: ['Stored events delayed', 'ops-watch'],
+  unknown: ['Unknown', 'muted'],
+}
+
+function feedAge(value) {
+  if (!Number.isFinite(value) || value < 0) return 'Not seen'
+  return value < 1 ? 'Just now' : age(value)
+}
+
+function feedGap(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return 'Not yet'
+  if (seconds < 0.1) return '<0.1 s'
+  return seconds < 60 ? `${seconds.toFixed(1)} s` : `${number(Math.round(seconds))} s`
+}
+
+function FeedFreshness({ feeds }) {
+  if (!feeds) return null
+  const configured = feeds.mode === 'configured'
+  const active = configured || feeds.mode === 'all'
+  const sources = active && Array.isArray(feeds.sources) ? feeds.sources.slice(0, configured ? 16 : 1) : []
+  const showGap = sources.some(source => source?.max_firewall_gap_seconds !== undefined)
+  return <section className="ops-panel" aria-label="Feed freshness">
+    <div className="ops-split">
+      <h3><Radio size={16} aria-hidden="true" />Feed freshness</h3>
+      {active && <p className="ops-note">
+        Alert after {number(feeds.timeout_seconds)} s · Startup grace {number(feeds.grace_seconds)} s
+      </p>}
+    </div>
+    {sources.length ? <>
+      <ul className="mt-3 divide-y divide-[var(--line)]">
+        {sources.map((source, index) => {
+          const slot = source?.slot
+          const label = !configured ? 'All sources' : Number.isInteger(slot) && slot >= 1 && slot <= 16 ? `Gateway ${slot}` : 'Gateway'
+          const [status, color] = Object.hasOwn(FEED_STATES, source?.state) ? FEED_STATES[source.state] : FEED_STATES.unknown
+          return <li key={index} className="grid gap-2 sm:grid-cols-4 items-center py-2 first:pt-0">
+            <div className="flex items-center justify-between gap-2 sm:block">
+              <h4 className="font-semibold">{label}</h4>
+              <span className={`text-xs font-medium ${color}`}>{status}</span>
+            </div>
+            <dl className={`sm:col-span-3 grid ${showGap ? 'grid-cols-4' : 'grid-cols-3'} gap-1 tabular-nums [&_dd]:font-semibold`}>
+              <Metric label="UDP" value={feedAge(source?.packet_age_seconds)} />
+              <Metric label="Firewall" value={feedAge(source?.firewall_age_seconds)} />
+              <Metric label="Stored" value={feedAge(source?.stored_age_seconds)} />
+              {showGap && <Metric label="Max gap" value={feedGap(source?.max_firewall_gap_seconds)} />}
+            </dl>
+          </li>
+        })}
+      </ul>
+      <p className="ops-note mt-1">
+        {configured && <>Gateway numbers follow the order in <code>INGEST_EXPECTED_GATEWAYS</code>. </>}
+        UDP and firewall ages use arrival time. Stored age uses the latest saved firewall event time.
+        {showGap && ' Max gap is the longest interval between two firewall packets since receiver startup.'}
+      </p>
+    </> : <p className={`mt-2 ${feeds.mode === 'invalid' ? 'ops-watch' : 'ops-note'}`}>
+      {feeds.mode === 'disabled' ? 'Feed monitoring is off.' : feeds.mode === 'invalid'
+        ? 'Check the expected gateways and feed timeout on the receiver.' : 'Feed status unavailable.'}
+    </p>}
+  </section>
 }
 
 function WriteDiagnostics({ writes, spool, delivery }) {
@@ -165,7 +230,8 @@ function ReceiverHealth({ databasePoll, onPerformance }) {
           Processing recent events. Some events may still be waiting for delivery.
         </p>}
         {(reasons.length > 0 || parseLoss) && <p role="alert" className="ops-alert">
-          Results may be incomplete. {reasons.includes('backlog_lag') ? 'Queued events are taking longer than expected to be written. ' : ''}
+          Results may be incomplete. {collection.feedAlerts.map(alert => alert.detail + ' ')}
+          {reasons.includes('backlog_lag') ? 'Queued events are taking longer than expected to be written. ' : ''}
           {reasons.includes('queue_pressure') ? 'The receiver queue is nearing capacity. ' : ''}
           {reasons.includes('delivery_retry') ? 'Database delivery is retrying after a failure. ' : ''}
           {parseLoss ? 'Some packets could not be parsed and are missing from searchable events. ' : ''}
@@ -184,6 +250,8 @@ function ReceiverHealth({ databasePoll, onPerformance }) {
             state={rates.dropped_per_second > 0 ? 'error' : undefined}
             detail={rates.window_seconds == null ? 'Sample window unknown' : `Drops over ${Math.round(rates.window_seconds)} seconds`} />
         </dl>
+
+        {fresh && <FeedFreshness feeds={ingestion.feeds} />}
 
         <div className="ops-duo">
           <div className="ops-panel">

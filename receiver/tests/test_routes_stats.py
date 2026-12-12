@@ -130,6 +130,7 @@ class TestStatsOverview:
         resp = test_client.get('/api/stats/overview?time_range=24h')
         assert resp.status_code == 200
         data = resp.json()
+        assert 'charts' not in data
         assert data['total'] == 1000
         assert data['allowed'] == 500
         assert data['blocked'] == 300
@@ -213,7 +214,7 @@ class TestStatsTables:
         test_client, mock_deps, _ = client
 
         # Two shared aggregation passes, followed by the selective threat list.
-        _mock_cursor_results(mock_deps, [
+        _, cursor = _mock_cursor_results(mock_deps, [
             [{'category': 'top_blocked_countries', 'label': 'US', 'count': 50},
              {'category': 'top_allowed_countries', 'label': 'CN', 'count': 30},
              {'category': 'top_blocked_services', 'label': 'SSH', 'count': 40},
@@ -233,6 +234,7 @@ class TestStatsTables:
 
         resp = test_client.get('/api/stats/tables?time_range=7d')
         assert resp.status_code == 200
+        assert 'REPEATABLE READ, READ ONLY' in cursor.execute.call_args_list[0].args[0]
         data = resp.json()
 
         expected_keys = [
@@ -317,3 +319,44 @@ def test_local_period_ends_honor_database_timezone(client):
     assert args == ['day', '1 day', [begin.isoformat()]]
     assert test_client.get(url).json()['period_ends'] == {}
     assert cursor.execute.call_count == 3
+
+
+@pytest.mark.parametrize('bounds', [True, False])
+def test_combined_overview_matches_standalone_chart_contract(client, monkeypatch, bounds):
+    test_client, deps, _ = client
+    begin = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(sys.modules['routes.stats'], 'parse_time_range', lambda _: begin)
+    summary = [dict(visible=True, log_type='system', direction=None, total=1,
+                    allowed=0, blocked=0, threats=0)]
+    series = [dict(period=begin, total=1, action_events=0)]
+    paired = [dict(summary[0], period=begin, action_events=0, block=0, redirect=0)]
+    _, cursor = _mock_cursor_results(deps, [paired, series])
+    cursor.connection.get_parameter_status.return_value = 'UTC'
+    params = {'time_range': '7d', 'bounds': bounds}
+    combined = test_client.get('/api/stats/overview', params={**params, 'include_charts': True}).json()
+    assert cursor.fetchall.call_count == 1
+    assert combined['total'] == 1
+    assert combined['charts']['traffic_by_action'] == []
+    if bounds:
+        assert combined['time_from'] == combined['charts']['time_from']
+        assert combined['charts']['period_ends'] == {begin.isoformat(): '2026-01-02T00:00:00+00:00'}
+    else:
+        assert 'time_from' not in combined and 'time_from' not in combined['charts']
+        assert 'period_ends' not in combined['charts']
+    standalone = test_client.get('/api/stats/charts', params=params).json()
+    assert standalone == combined['charts']
+
+
+def test_failed_chart_rolls_back_entire_combined_overview(client, monkeypatch):
+    from psycopg2.errors import QueryCanceled
+
+    test_client, deps, _ = client
+    connection, _ = _mock_cursor_results(deps, [[]])
+    charts = MagicMock(side_effect=QueryCanceled('Synthetic timeout'))
+    monkeypatch.setattr(sys.modules['routes.stats'], 'raw_summary', charts)
+    response = test_client.get('/api/stats/overview?include_charts=true')
+    assert response.status_code == 500 and response.json() == {'detail': 'Internal server error'}
+    charts.assert_called_once()
+    connection.commit.assert_not_called()
+    connection.rollback.assert_called_once_with()
+    deps.put_conn.assert_called_once_with(connection)

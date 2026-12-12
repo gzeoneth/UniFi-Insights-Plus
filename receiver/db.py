@@ -173,6 +173,7 @@ class InsertResult:
     dropped_repeats: int = 0
     commit_ms: float | None = None
     wal_bytes: int | None = None
+    dropped_ingest_ids: list = field(default_factory=list, repr=False)
 
 
 # Column names matching the logs table
@@ -1368,6 +1369,8 @@ END $$;""",
                 cur.execute('RELEASE SAVEPOINT isolate_log_rows')
                 if len(segment) == 1:
                     result.dropped += 1
+                    if segment[0].get('ingest_id') is not None:
+                        result.dropped_ingest_ids.append(segment[0]['ingest_id'])
                     occurrences = segment[0].get('occurrence_count')
                     if type(occurrences) is int and 2 <= occurrences <= 1000:
                         result.dropped_repeats += occurrences - 1

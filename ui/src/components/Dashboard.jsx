@@ -21,6 +21,16 @@ const TYPES = { firewall: 'Firewall', dns: 'DNS', dhcp: 'DHCP', wifi: 'Wi-Fi', i
 const DIRECTIONS = { inbound: 'Inbound', outbound: 'Outbound', inter_vlan: 'Inter-VLAN', nat: 'NAT', local: 'Local', vpn: 'VPN' }
 const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' })
 
+function Skeleton({ layout }) {
+  return (
+    <div className={`dash-skeleton dash-${layout}`} aria-hidden="true">
+      {Array.from({ length: layout === 'metrics' ? 4 : layout === 'pair' ? 2 : 1 }, (_, i) => (
+        <div key={i} className="dash-card motion-safe:animate-pulse"><div /><div /></div>
+      ))}
+    </div>
+  )
+}
+
 function Tier({ title, state, placeholder, children }) {
   const failed = state.status === 'error' || state.status === 'stale'
   return <>
@@ -32,14 +42,12 @@ function Tier({ title, state, placeholder, children }) {
         </button>
       </div>
     )}
-    {state.data ? children : !failed && (
-      <div role="status" className={`dash-skeleton dash-${placeholder}`}>
-        <span className="sr-only">Loading {title.toLowerCase()}…</span>
-        {Array.from({ length: placeholder === 'metrics' ? 4 : placeholder === 'pair' ? 2 : 1 }, (_, i) => (
-          <div key={i} className="dash-card motion-safe:animate-pulse"><div /><div /></div>
-        ))}
-      </div>
-    )}
+    {state.data ? children : !failed && <>
+      <span className="sr-only" role="status">Loading {title.toLowerCase()}…</span>
+      {placeholder === 'traffic'
+        ? <><Skeleton layout="metrics" /><Skeleton layout="pair" /></>
+        : <Skeleton layout={placeholder} />}
+    </>}
   </>
 }
 
@@ -96,13 +104,14 @@ export default function Dashboard({ maxFilterDays, active = true }) {
   const fetchers = useDashboardFetchers()
   // Queue misses in display order. Each cache hit can render immediately,
   // including lower sections while an earlier request is still running.
-  const overview = useDashboardTier('overview', timeRange, excludeGroups, fetchers.overview, { ready: active })
+  // Totals and intervals represent one database snapshot. Keep them together
+  // across cache hits, refreshes, retries and time range changes.
+  const overview = useDashboardTier('traffic', timeRange, excludeGroups, fetchers.traffic, { ready: active })
   const cutoff = overview.data?.time_from
   const scope = useMemo(() => cutoff ? { time_from: cutoff } : { time_range: timeRange }, [cutoff, timeRange])
-  const charts = useDashboardTier('charts', timeRange, excludeGroups, fetchers.charts, { ready: active })
   const security = useDashboardTier('security', timeRange, null, fetchers.security, { ready: active, cache: false })
   const tables = useDashboardTier('tables', timeRange, excludeGroups, fetchers.tables, { ready: active })
-  const tiers = [overview, charts, security, tables]
+  const tiers = [overview, security, tables]
   const busy = tiers.some(tier => tier.refreshing || tier.loading)
   const oldest = Math.min(...tiers.map(tier => tier.fetchedAt || Infinity))
 
@@ -133,11 +142,9 @@ export default function Dashboard({ maxFilterDays, active = true }) {
             </button>
           </div>
         </div>
-        <Tier title="Overview" state={overview} placeholder="metrics">
+        <Tier title="Overview and charts" state={overview} placeholder="traffic">
           <Metrics data={overview.data} scope={scope} filtered={!!excludeGroups} />
-        </Tier>
-        <Tier title="Charts" state={charts} placeholder="pair">
-          <DashboardCharts key={timeRange} data={charts.data} timeRange={timeRange} />
+          <DashboardCharts key={timeRange} data={overview.data?.charts} timeRange={timeRange} />
         </Tier>
         <Tier title="Security events" state={security} placeholder="security">
           <SecuritySummaryContent data={security.data} filtered={!!excludeGroups} />
