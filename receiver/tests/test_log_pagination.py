@@ -58,6 +58,51 @@ def test_legacy_default_still_counts(logs_api):
     assert any('COUNT(*)' in call.args[0] for call in cur.execute.call_args_list)
 
 
+def test_table_projection_keeps_identity_ips_and_cursor_without_detail_fields(logs_api, monkeypatch):
+    api, logs, deps = logs_api
+    cur = deps.get_conn.return_value.cursor.return_value.__enter__.return_value
+    stamp = datetime.now(timezone.utc)
+    columns = (*logs._TABLE_COLUMNS, 'src_device_name', 'dst_device_name')
+    cur.description = [(name,) for name in columns]
+    values = dict(timestamp=stamp, src_ip='192.0.2.8', src_device_name='Example client',
+                  hostname='example-gateway', event_source='unifi_ips', ips_signature_id='20',
+                  rule_name='Example', ips_signature='Example signal', threat_score=59,
+                  threat_categories=['Example category'], abuse_hostnames='example.test')
+    cur.__iter__.return_value = [tuple({**values, 'id': i}.get(key) for key in columns)
+                                 for i in (3, 2)]
+    cur.fetchone.return_value = {'max_id': 3}
+
+    def annotate(cfg, row):
+        deps.put_conn.assert_called_once_with(deps.get_conn.return_value)
+        row['src_identity_source'] = 'inventory_or_log'
+        row['src_device_vlan'] = 99
+
+    monkeypatch.setattr(logs, 'annotate_record', annotate)
+    resp = api.get('/api/logs', params={'projection': 'table', 'count_mode': 'none',
+                                         'pagination': 'cursor', 'per_page': 1})
+    assert resp.status_code == 200, resp.text
+    page = resp.json()
+    assert page['has_more'] and page['next_cursor']
+    assert page['total'] is None and len(page['data']) == 1
+    item = page['data'][0]
+    assert item['id'] == 3 and item['timestamp'] == stamp.isoformat()
+    assert item['src_device_vlan'] == 99
+    assert item['src_identity_source'] == 'inventory_or_log'
+    for key, value in values.items():
+        if key != 'timestamp':
+            assert item[key] == value
+    sql = cur.execute.call_args.args[0]
+    assert 'page.*' not in sql
+    for field in ('raw_log', 'abuse_last_reported', 'created_at', 'ingest_id', 'geo_lat'):
+        assert field not in item and f'page.{field}' not in sql
+
+
+def test_unknown_projection_rejected_before_checkout(logs_api):
+    api, _, deps = logs_api
+    assert api.get('/api/logs?projection=invalid').status_code == 422
+    deps.get_conn.assert_not_called()
+
+
 @pytest.mark.parametrize('per_page', [500, 1000])
 def test_large_pages_are_bounded_and_preserve_has_more(logs_api, per_page):
     api, _, deps = logs_api
@@ -224,6 +269,44 @@ def test_large_cursor_pages_cover_every_row_once_with_frozen_count(pg_api):
     }).json()
     assert recount['total'] == 1205 and recount['pages'] == 2
     assert recount['data'] == first['data']
+
+
+def test_table_projection_preserves_raw_search_counts_and_cursor_boundaries(pg_api):
+    api, _, conn = pg_api
+    with conn.cursor() as cur:
+        cur.execute("""ALTER TABLE logs
+            ADD COLUMN direction text, ADD COLUMN src_port integer, ADD COLUMN dst_port integer,
+            ADD COLUMN service_name text, ADD COLUMN rule_desc text,
+            ADD COLUMN interface_in text, ADD COLUMN interface_out text,
+            ADD COLUMN hostname text, ADD COLUMN dns_query text, ADD COLUMN dhcp_event text,
+            ADD COLUMN wifi_event text, ADD COLUMN geo_country text, ADD COLUMN asn_name text,
+            ADD COLUMN abuse_hostnames text, ADD COLUMN threat_score integer,
+            ADD COLUMN threat_categories text[], ADD COLUMN remote_ip inet, ADD COLUMN rdns text,
+            ADD COLUMN ips_signature text, ADD COLUMN ips_severity smallint, ADD COLUMN ips_risk text,
+            ADD COLUMN created_at timestamptz DEFAULT NOW()""")
+        cur.execute("""INSERT INTO logs(timestamp,src_ip,dst_ip,raw_log,ips_signature_id,threat_categories)
+            SELECT now() - interval '1 minute', '192.0.2.10', '2001:db8::3',
+                   CASE WHEN n=2 THEN 'unrelated' ELSE 'sample-event' END, '56', ARRAY['sample']
+            FROM generate_series(1,4) AS n""")
+        cur.execute("""INSERT INTO unifi_clients(ip,device_name) VALUES ('192.0.2.10', 'Sample')""")
+    conn.commit()
+    params = {'pagination': 'cursor', 'per_page': 2, 'search': 'sample-event'}
+    full = api.get('/api/logs', params=params).json()
+    params['cursor'] = full['page_cursor']
+    params['projection'] = 'table'
+    table = api.get('/api/logs', params=params).json()
+    assert table['total'] == full['total'] == 3
+    assert table['next_cursor'] == full['next_cursor']
+    for row, original in zip(table['data'], full['data'], strict=True):
+        assert 'raw_log' not in row and original['raw_log'] == 'sample-event'
+        assert row['src_device_name'] == 'Sample'
+        assert row['threat_categories'] == ['sample'] and row['ips_signature_id'] == '56'
+        assert row == {key: original[key] for key in row}
+    following = api.get('/api/logs', params={**params, 'cursor': table['next_cursor']}).json()
+    assert [row['id'] for row in table['data'] + following['data']] == [4, 3, 1]
+    assert not following['has_more']
+    alternate = api.get('/api/logs?projection=table&sort=created_at&order=asc').json()
+    assert [row['id'] for row in alternate['data']] == [1, 2, 3, 4]
 
 
 @pytest.mark.parametrize('value,expected', [

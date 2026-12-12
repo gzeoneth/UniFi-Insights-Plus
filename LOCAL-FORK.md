@@ -6,6 +6,8 @@ This fork publishes source code and synthetic test fixtures only. Keep deploymen
 
 ## Changes
 
+Version `3.7.2-gzeon.15` updates Log Stream, Dashboard, Flow View, Operations and Settings. It adds a smaller table response, on-demand event details, windowed rendering and precompressed assets. See [using the console](docs/performance.md#console-behavior-in-15) and [local validation](docs/fork-validation.md#console-performance-and-usability-372-gzeon15). There is no new schema or deployment setting. The browser extension is built separately.
+
 - Parse UniFi CEF IPS events and preserve their signature, action, risk, severity and timestamp. IP reputation remains a separate signal. The dashboard and event details display both.
 - Prefer the actual IP when naming routed clients. Do not name a remote client after the transit router's MAC. IP reputation lists use the remote endpoint.
 - Persist pending batches in a bounded SQLite spool before database delivery. UUIDs make retries idempotent. Count committed rows, duplicates, failures and queue overflow separately.
@@ -22,7 +24,7 @@ This fork publishes source code and synthetic test fixtures only. Keep deploymen
 
 ## Build and test
 
-Use Python 3.12 or newer with `receiver/requirements.txt` and `receiver/requirements-test.txt`. Run `pytest receiver/tests` with `receiver` on `PYTHONPATH`. From `ui`, run `npm ci`, `npm test`, and `npm run build`.
+Use Python 3.12 or newer with `receiver/requirements.txt` and `receiver/requirements-test.txt`. Run `pytest receiver/tests` with `receiver` on `PYTHONPATH`. From `ui`, run `npm ci`, `npm test`, and `npm run build && node check-build.mjs`.
 
 `scripts/build-local.sh linux/amd64` builds and exports a local image for an x86 NAS. Use `linux/arm64` for an ARM host. The script never pushes an image. Set `DOCKER_CONTEXT=orbstack` when using that local runtime. Archives and checksums are in `.local/artifacts/`.
 
@@ -46,7 +48,7 @@ Before merging, use a local build for staging or explicitly dispatch the workflo
 
 `compose.gzeon.yml` starts a separate instance with its own database and persistent ingestion/archive volumes. It defaults to loopback ports 8091 and 1514, so it does not replace or compete with the existing collector. A four-GiB container limit is a resource ceiling, not a throughput guarantee.
 
-1. After a merged-PR or manual image workflow succeeds, pull the versioned GHCR image used by `compose.gzeon.yml`. For local staging, build locally, copy its archive privately to the Docker host, and load it with `docker image load -i <archive>`. Set `INSIGHTS_IMAGE=unifi-insights-plus:3.7.2-gzeon.14` and `INSIGHTS_PULL_POLICY=never` in the private `.env` for that local image.
+1. After a merged-PR or manual image workflow succeeds, pull the versioned GHCR image used by `compose.gzeon.yml`. For local staging, build locally, copy its archive privately to the Docker host, and load it with `docker image load -i <archive>`. Set `INSIGHTS_IMAGE=unifi-insights-plus:3.7.2-gzeon.15` and `INSIGHTS_PULL_POLICY=never` in the private `.env` for that local image.
 2. Create a private `.env` from the upstream `.env.example`. Set a new database password for staging. When restoring production data, preserve the existing database password and encryption `SECRET_KEY`; changing the encryption key prevents saved credentials from decrypting.
 3. Take a PostgreSQL custom-format backup of the existing database using `pg_dump -Fc`. Keep its configuration, image version, secret file, and MaxMind mounts together in private storage. The app's JSON configuration export is not a database backup.
 4. Restore into the separate database volume, then start the custom image. Verify schema migration, counts, raw messages, credentials and CEF backfill there first. Never attach two running PostgreSQL processes to the same data directory.

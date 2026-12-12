@@ -21,9 +21,9 @@ const DIMENSION_OPTIONS = [
 ]
 
 const COLUMN_COLORS = [
-  { node: '#14b8a6', link: 'rgba(20,184,166,0.45)' },  // teal
-  { node: '#a855f7', link: 'rgba(168,85,247,0.45)' },   // purple
-  { node: '#22c55e', link: 'rgba(34,197,94,0.45)' },    // green
+  { node: '#256bd7', link: 'rgba(72,141,249,0.72)' },
+  { node: '#7650c4', link: 'rgba(160,123,234,0.70)' },
+  { node: '#087f7e', link: 'rgba(34,197,170,0.62)' },
 ]
 
 const OTHER_COLOR = { node: '#6b7280', link: 'rgba(107,114,128,0.35)' }
@@ -94,7 +94,7 @@ export default function SankeyChart({ filters, refreshKey, onNodeClick, activeFi
   const { data, loading, error } = useFlowQuery('sankey',
     { ...filters, dimensions: dims.join(','), top_n: n, ip: hostIp || undefined },
     fetchFlowGraph, refreshKey, Number.isInteger(n) && n >= 1)
-  const [tooltip, setTooltip] = useState(null)
+  const tooltipRef = useRef(null)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [dimMenu, setDimMenu] = useState(null) // { dimIndex, x, y, color }
   const svgRef = useRef(null)
@@ -221,17 +221,19 @@ export default function SankeyChart({ filters, refreshKey, onNodeClick, activeFi
     return (COLUMN_COLORS[colIdx] || COLUMN_COLORS[0]).link
   }
 
-  const handleMouseMove = (e, label, value) => {
-    const el = containerRef.current
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    const total = data?.nodes?.reduce((sum, n) => sum + n.value, 0) / dims.length || 1
-    const pct = ((value / total) * 100).toFixed(1)
-    setTooltip({
-      x: e.clientX - rect.left + el.scrollLeft + 12,
-      y: e.clientY - rect.top + el.scrollTop - 10,
-      text: `${label}: ${formatNumber(value)} (${pct}%)`,
-    })
+  // Pointer motion must not reconcile every SVG node and link.
+  const total = useMemo(() => (data?.nodes?.reduce((sum, node) => sum + node.value, 0) / dims.length) || 1,
+    [data, dims.length])
+  const hideTooltip = () => { if (tooltipRef.current) tooltipRef.current.hidden = true }
+  const handleMouseMove = (event, label, value) => {
+    const tip = tooltipRef.current
+    if (!tip) return
+    const text = `${label}: ${formatNumber(value)} (${((value / total) * 100).toFixed(1)}%)`
+    if (tip.textContent !== text) tip.textContent = text
+    tip.hidden = false
+    const x = Math.max(6, Math.min(event.clientX + 12, window.innerWidth - tip.offsetWidth - 8))
+    const y = Math.max(6, event.clientY - tip.offsetHeight - 8)
+    tip.style.transform = `translate3d(${x}px, ${y}px, 0)`
   }
 
   // Column headers with dimension info for inline selects
@@ -382,7 +384,7 @@ export default function SankeyChart({ filters, refreshKey, onNodeClick, activeFi
           <h3 className="hidden sm:block text-xs font-semibold text-gray-300 uppercase tracking-wider">Flow Graph</h3>
           <InfoTooltip>
             <p>Click a column header badge to change its dimension.</p>
-            <p>Click a node bar to filter the IP Pairs table below.</p>
+            <p>Select a node to filter IP pairs.</p>
           </InfoTooltip>
         </div>
 
@@ -452,7 +454,7 @@ export default function SankeyChart({ filters, refreshKey, onNodeClick, activeFi
       </div>
 
       {/* Chart — scrollable vertically and horizontally (originally vertical-only; horizontal added for mobile) */}
-      <div className="relative p-3 overflow-y-auto overflow-x-auto min-h-0 flex-1" ref={containerRef}>
+      <div className="relative p-3 overflow-y-auto overflow-x-auto min-h-0 flex-1" ref={containerRef} onScroll={hideTooltip}>
         {loading ? (
           <div className="animate-pulse space-y-3 p-4">
             {[...Array(8)].map((_, i) => (
@@ -468,7 +470,7 @@ export default function SankeyChart({ filters, refreshKey, onNodeClick, activeFi
         ) : !layout ? (
           <div className="flex items-center justify-center h-48 text-xs text-gray-500">No flow data for this time range</div>
         ) : (
-          <div onMouseLeave={() => setTooltip(null)}>
+          <div onMouseLeave={hideTooltip}>
             <svg
               ref={svgRef}
               width={layout.width}
@@ -513,7 +515,7 @@ export default function SankeyChart({ filters, refreshKey, onNodeClick, activeFi
                     opacity={0.3}
                     className="hover:opacity-100 transition-opacity"
                     onMouseMove={e => handleMouseMove(e, `${link.source.label} \u2192 ${link.target.label}`, link.value)}
-                    onMouseLeave={() => setTooltip(null)}
+                    onMouseLeave={hideTooltip}
                   />
                 ))}
               </g>
@@ -539,7 +541,17 @@ export default function SankeyChart({ filters, refreshKey, onNodeClick, activeFi
                     stroke={isActive ? '#ffffff' : isOther ? '#6b7280' : 'none'}
                     strokeWidth={isActive ? 2 : 1}
                     onMouseMove={e => handleMouseMove(e, node.label, node.value)}
-                    onMouseLeave={() => setTooltip(null)}
+                    onMouseLeave={hideTooltip}
+                    role={isClickable ? 'button' : undefined}
+                    tabIndex={isClickable ? 0 : undefined}
+                    aria-label={isClickable ? `${dimLabel(node.type)} ${node.label}, ${formatNumber(node.value)} events` : undefined}
+                    aria-pressed={isClickable ? Boolean(isActive) : undefined}
+                    onKeyDown={isClickable ? e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        onNodeClick({ type: node.type, value: node.label })
+                      }
+                    } : undefined}
                     onClick={isClickable ? () => onNodeClick({ type: node.type, value: node.label }) : undefined}
                     className={isClickable ? 'cursor-pointer' : 'cursor-default'}
                   />
@@ -549,16 +561,7 @@ export default function SankeyChart({ filters, refreshKey, onNodeClick, activeFi
               })}
             </svg>
 
-            {/* HTML tooltip — positioned over container, not inside SVG */}
-            {tooltip && (
-              <div
-                className="absolute z-10 px-2.5 py-1.5 rounded bg-black border border-gray-700 text-xs text-gray-200 whitespace-nowrap pointer-events-none shadow-lg"
-                style={{ left: tooltip.x, top: tooltip.y }}
-              >
-                {tooltip.text}
-              </div>
-            )}
-
+            <div ref={tooltipRef} hidden className="flow-tooltip" />
           </div>
         )}
       </div>

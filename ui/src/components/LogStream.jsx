@@ -1,3 +1,6 @@
+import { ArrowUp, Columns3, Download, RefreshCw, Sigma, X } from 'lucide-react'
+import LogEventDialog from './LogEventDialog'
+import './logStream.css'
 import { useExclusionProfile, ExclusionCounts } from './ExclusionProfiles'
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { fetchLogs, fetchLog, getExportUrl, fetchLogCountsByType } from '../api'
@@ -127,7 +130,8 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
   })
   const [autoRefresh, setAutoRefresh] = useState(() => readPreference(REFRESH_STORAGE_KEY, true, value => typeof value === 'boolean'))
   const [expandedId, setExpandedId] = useState(null)
-  const [detailedLog, setDetailedLog] = useState(null)
+  const [detail, setDetail] = useState(null)
+  const [detailRequest, setDetailRequest] = useState(0)
   const [hiddenColumns, setHiddenColumns] = useState(() => new Set(readPreference(COLUMNS_STORAGE_KEY, [], value => Array.isArray(value)
     && value.every(key => TOGGLEABLE_COLUMNS.some(column => column.key === key)))))
   const [showColumnsMenu, setShowColumnsMenu] = useState(false)
@@ -135,6 +139,7 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
   const scrollRef = useRef(null)
   const [showScrollTop, setShowScrollTop] = useState(false)
   const [drillContext, setDrillContext] = useState(null)
+  const [navigation, setNavigation] = useState(null)
 
   // Derive hidden log types: processing disabled AND confirmed zero records in DB
   // null = unknown (fetch pending/failed) — keep badges visible until confirmed zero
@@ -143,7 +148,11 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
   const systemDisabled = uiSettings?.system_processing_enabled === false
   useEffect(() => {
     if (!wifiDisabled && !systemDisabled) { setLogTypeCounts(null); return }
-    fetchLogCountsByType().then(setLogTypeCounts).catch(err => console.error('Failed to load log counts:', err))
+    let current = true
+    fetchLogCountsByType().then(counts => {
+      if (current) setLogTypeCounts(counts)
+    }).catch(() => { if (current) setLogTypeCounts(null) })
+    return () => { current = false }
   }, [wifiDisabled, systemDisabled])
   const hiddenLogTypes = useMemo(() => {
     const hidden = new Set()
@@ -156,6 +165,8 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
   // Apply drill filters from FlowView (F1/F4/F8)
   useEffect(() => {
     if (!drillFilters) return
+    setExpandedId(null)
+    setNavigation(null)
     setFilters(prev => ({
       ...DEFAULT_FILTERS,
       ...flowDrillScope(drillFilters),
@@ -182,10 +193,10 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
 
   const clearDrill = useCallback(() => {
     setDrillContext(null)
+    setNavigation(null)
     setFilters(prev => ({ ...DEFAULT_FILTERS, per_page: prev.per_page, sort: prev.sort, order: prev.order }))
     window.dispatchEvent(new Event('returnFromDrill'))
   }, [])
-
 
   useEffect(() => {
     writePreference(FILTERS_STORAGE_KEY, filterSnapshot(filters))
@@ -213,23 +224,32 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
         setShowColumnsMenu(false)
       }
     }
+    const onKeyDown = event => {
+      if (event.key === 'Escape') {
+        setShowColumnsMenu(false)
+        columnsMenuRef.current?.querySelector('button')?.focus()
+      }
+    }
     document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handler)
+      document.removeEventListener('keydown', onKeyDown)
+    }
   }, [showColumnsMenu])
 
-  const scopeKey = JSON.stringify({ ...filters, page: undefined, exclude_groups: excludeGroups })
-  const [navigation, setNavigation] = useState(null)
+  const scopeKey = useMemo(() => JSON.stringify({ ...filters, page: undefined, exclude_groups: excludeGroups }), [filters, excludeGroups])
   const page = navigation?.scopeKey === scopeKey ? navigation.page : 1
   const cursor = navigation?.scopeKey === scopeKey ? navigation.cursor : null
   const cursorHistory = useRef({ scopeKey: null, pages: [] })
   const cursorMode = !filters.sort || filters.sort === 'timestamp'
   const isRefreshing = autoRefresh && expandedId === null && page === 1 && !cursor
-  const params = { ...filters, page, sort: filters.sort || 'timestamp', order: filters.order || 'desc', exclude_groups: excludeGroups, count_mode: 'none',
+  const params = { ...filters, page, sort: filters.sort || 'timestamp', order: filters.order || 'desc', exclude_groups: excludeGroups, count_mode: 'none', projection: 'table',
     pagination: cursorMode ? 'cursor' : 'offset', cursor: cursorMode ? cursor : null }
   const poll = useSerializedPoll({ params, fetcher: fetchLogs, enabled: isRefreshing })
   const data = poll.data || { data: [], total: null, pages: null, view_counts: null }
   const loading = poll.loading
-  const lastUpdate = poll.loadedAt
+  const lastUpdate = poll.data && poll.loadedAt
   const loadError = poll.error
     ? (poll.error.status === 400 ? poll.error.message : 'Could not load events for the current filters. Refresh to try again.') : ''
   const showDnsHelp = Boolean(poll.data) && !loading && !loadError && page === 1 && data.data.length === 0
@@ -248,29 +268,31 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
   useEffect(() => { onPauseChange?.(!isRefreshing || !poll.visible) }, [isRefreshing, poll.visible, onPauseChange])
 
   const refreshLatest = () => {
+    scrollRef.current?.scrollTo?.({ top: 0 })
     setExpandedId(null)
     if (page !== 1 || cursor) setNavigation(null)
     else poll.refresh()
   }
 
-  // Fetch detail data when a row is expanded
+  // Table responses omit raw messages and enrichment. Only display the
+  // matching full detail response, even if the previous event arrives late.
   useEffect(() => {
-    if (expandedId === null) { setDetailedLog(null); return }
-    let cancelled = false
-    fetchLog(expandedId)
-      .then(detail => { if (!cancelled) setDetailedLog(detail) })
-      .catch(() => { if (!cancelled) setDetailedLog(null) })
-    return () => { cancelled = true }
-  }, [expandedId])
+    setDetail(null)
+    if (expandedId === null) return
+    const controller = new AbortController()
+    fetchLog(expandedId, { signal: controller.signal })
+      .then(data => {
+        if (controller.signal.aborted) return
+        setDetail(data?.id === expandedId ? { id: expandedId, data } : { id: expandedId, error: true })
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDetail({ id: expandedId, error: true })
+      })
+    return () => controller.abort()
+  }, [expandedId, detailRequest])
 
-  // Collapsing resumes the regular polling delay without adding a second request.
-  const handleToggleExpand = (id) => {
-    if (expandedId === id) {
-      setExpandedId(null)
-    } else {
-      setExpandedId(id)
-    }
-  }
+  const handleToggleExpand = useCallback(id => setExpandedId(current => current === id ? null : id), [])
+  const handleHideAllow = useCallback(row => openDraft(row, filters), [openDraft, filters])
 
   // Show scroll-to-top button when scrolled down
   useEffect(() => {
@@ -281,12 +303,21 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
     return () => el.removeEventListener('scroll', handleScroll)
   }, [])
 
-  useEffect(() => { setExpandedId(null) }, [excludeGroups])
-
-  const handleFilterChange = (newFilters) => {
+  useEffect(() => {
     setExpandedId(null)
-    setFilters({ ...newFilters, page: 1 })
-  }
+    setNavigation(null)
+  }, [excludeGroups])
+  useEffect(() => { scrollRef.current?.scrollTo?.({ top: 0 }) }, [scopeKey, page])
+
+  const handleFilterChange = useCallback(newFilters => {
+    setExpandedId(null)
+    setNavigation(null)
+    setFilters({ ...DEFAULT_FILTERS, ...newFilters, page: 1 })
+  }, [])
+
+  const handleSort = useCallback(() => {
+    handleFilterChange({ ...filters, sort: 'timestamp', order: filters.order === 'asc' ? 'desc' : 'asc' })
+  }, [filters, handleFilterChange])
 
   const handlePageChange = (page) => {
     setExpandedId(null)
@@ -310,155 +341,114 @@ export default function LogStream({ version, latestRelease, maxFilterDays, drill
     return next
   }
 
-  return (
-    <div className="flex flex-col h-full">
-      {/* Drill indicator banner (F8) */}
-      {drillContext && (
-        <div className="flex items-center justify-between px-4 py-1.5 bg-blue-500/10 border-b border-blue-500/30 text-xs text-blue-400">
-          <span>Showing: <span className="font-medium text-blue-300">{drillContext}</span></span>
-          <button onClick={clearDrill} className="text-blue-400 hover:text-blue-300 ml-4">&#x2715;</button>
-        </div>
-      )}
-      {/* Filters */}
-      <div className="px-4 py-2.5 border-b border-gray-800 bg-gray-950 relative z-20">
-        <FilterBar filters={filters} onChange={handleFilterChange} maxFilterDays={maxFilterDays} prefetchedInterfaces={prefetchedInterfaces} hiddenLogTypes={hiddenLogTypes} />
-        <FieldFilters filters={filters} onChange={handleFilterChange} presets={LOG_PRESETS} onPresetSelect={handlePresetSelect} profileApplied={!!excludeGroups} />
-        {!loading && <ExclusionCounts counts={data.view_counts} unknown={Boolean(excludeGroups)} />}
-        {loadError && <p role="alert" className="text-sm text-red-400">{loadError}</p>}
-      </div>
+  const live = isRefreshing && poll.visible
+  const menuColumns = TOGGLEABLE_COLUMNS.filter(col => !(col.key === 'asn' && uiSettings?.ui_ip_subline === 'asn_or_abuse'))
+  const visibleColumns = menuColumns.filter(col => !hiddenColumns.has(col.key)).length
 
-      {/* Toolbar */}
-      <div className="flex items-center justify-between px-4 py-1.5 border-b border-gray-800/50 bg-gray-950">
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => {
-              if (cursor || page > 1) { setNavigation(null); setAutoRefresh(true) }
-              else setAutoRefresh(value => !value)
-            }}
-            className={`flex items-center gap-1.5 text-[11px] transition-colors ${
-              isRefreshing ? 'text-emerald-400' : 'text-amber-400'
-            }`}
-          >
-            <span className={`w-1.5 h-1.5 rounded-full ${isRefreshing && poll.visible ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
-            {isRefreshing && poll.visible ? 'Live' : 'Paused'}
-          </button>
-          {(!isRefreshing || !poll.visible) && <span className="text-[10px] text-gray-500">Automatic requests stopped</span>}
-          {lastUpdate && (
-            <span className="text-[10px] text-gray-500">
-              Updated {lastUpdate.toLocaleTimeString('en-GB')}
-            </span>
-          )}
-          {data.timings?.query_ms != null && <span className="text-[10px] text-gray-500">
-            Page {Math.round(data.timings.query_ms)} ms{data.timings.count_ms != null ? ` · count ${Math.round(data.timings.count_ms)} ms` : ''}
+  return (
+    <div className="log-stream">
+      <div className="log-toolbar">
+        <h1>Log stream</h1>
+        <button type="button" className="log-live" aria-pressed={live}
+          title={live ? 'Pause automatic updates' : 'Resume automatic updates on the latest page'}
+          onClick={() => {
+            if (cursor || page > 1) { setNavigation(null); setAutoRefresh(true) }
+            else setAutoRefresh(value => !value)
+          }}>
+          <i />{live ? 'Live' : 'Paused'}
+        </button>
+        <div className="log-timings">
+          {!live && <span>Automatic requests stopped</span>}
+          {lastUpdate && <span>Updated {lastUpdate.toLocaleTimeString('en-GB')}</span>}
+          {data.timings?.query_ms != null && <span title="Database query time">
+            Page {Math.round(data.timings.query_ms)} ms{data.timings.count_ms != null ? ' · count ' + Math.round(data.timings.count_ms) + ' ms' : ''}
           </span>}
         </div>
-        <div className="flex items-center gap-2">
-          <div className="relative inline-flex items-center" ref={columnsMenuRef}>
-            {(() => {
-              const asnAsSubline = uiSettings?.ui_ip_subline === 'asn_or_abuse'
-              const menuColumns = TOGGLEABLE_COLUMNS.filter(col => !(col.key === 'asn' && asnAsSubline))
-              return (
-                <>
-                  <button
-                    onClick={() => setShowColumnsMenu(v => !v)}
-                    className={`text-[11px] transition-colors ${hiddenColumns.size > 0 ? 'text-amber-400' : 'text-gray-400 hover:text-gray-200'}`}
-                  >
-                    Columns{hiddenColumns.size > 0 ? ` (${menuColumns.length - hiddenColumns.size}/${menuColumns.length})` : ''}
-                  </button>
-                  {showColumnsMenu && (
-                    <div className="absolute right-0 top-full mt-1 w-40 bg-gray-950 border border-gray-700 rounded shadow-lg z-20 py-1">
-                      {menuColumns.map(col => (
-                        <label
-                          key={col.key}
-                          className="flex items-center gap-2 px-3 py-1.5 text-xs text-gray-300 hover:bg-gray-800 cursor-pointer select-none"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={!hiddenColumns.has(col.key)}
-                            onChange={() => toggleColumn(col.key)}
-                            className="ui-checkbox"
-                          />
-                          {col.label}
-                        </label>
-                      ))}
-                      <div className="border-t border-gray-700 mt-1 pt-1 px-3 pb-1">
-                        <button
-                          onClick={() => setShowColumnsMenu(false)}
-                          className="w-full text-xs text-gray-300 hover:text-gray-200 py-1 transition-colors"
-                        >
-                          Done
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </>
-              )
-            })()}
-          </div>
-          <button
-            onClick={refreshLatest}
-            className="text-[11px] text-gray-400 hover:text-gray-200 transition-colors"
-          >
-            ↻ Refresh
+        <div className="log-tools">
+          <button type="button" className="log-tool" aria-label="Refresh" title="Refresh latest events" onClick={refreshLatest} disabled={loading}>
+            <RefreshCw size={15} aria-hidden="true" /><span>Refresh</span>
           </button>
-          <button type="button" disabled={loading}
+          <div className="relative" ref={columnsMenuRef}>
+            <button type="button" className="log-tool" aria-label="Columns" title="Choose visible columns"
+              aria-expanded={showColumnsMenu} onClick={() => setShowColumnsMenu(v => !v)}>
+              <Columns3 size={15} aria-hidden="true" /><span>Columns{visibleColumns < menuColumns.length ? ' (' + visibleColumns + '/' + menuColumns.length + ')' : ''}</span>
+            </button>
+            {showColumnsMenu && <div className="log-columns" role="group" aria-label="Visible columns">
+              {menuColumns.map(col => <label key={col.key}>
+                <input type="checkbox" checked={!hiddenColumns.has(col.key)} onChange={() => toggleColumn(col.key)} className="ui-checkbox" />
+                {col.label}
+              </label>)}
+              <button type="button" className="log-tool" onClick={() => setShowColumnsMenu(false)}>Done</button>
+            </div>}
+          </div>
+          <button type="button" className="log-tool" disabled={loading} aria-label="Count matching events"
             onClick={() => {
               setAutoRefresh(false)
               poll.refresh({ count_mode: 'exact', cursor: data.page_cursor || cursor })
             }}
-            className="text-[11px] text-gray-400 hover:text-gray-200 disabled:opacity-40"
-            title="Pause updates and count all matching events in this time window. This can take longer than loading a page.">
-            Count matching events
+            title="Pause updates and count all matching events. This can take longer than loading a page.">
+            <Sigma size={15} aria-hidden="true" /><span>Count events</span>
           </button>
-          <a
-            href={getExportUrl({ ...filters, exclude_groups: excludeGroups })}
-            className="text-[11px] text-gray-400 hover:text-gray-200 transition-colors"
-          >
-            ↓ Export CSV
+          <a className="log-tool log-primary" aria-label="Export CSV" title="Export CSV"
+            href={getExportUrl({ ...filters, exclude_groups: excludeGroups })}>
+            <Download size={15} aria-hidden="true" /><span>Export CSV</span>
           </a>
         </div>
       </div>
-
-      {showDnsHelp && <aside aria-label="DNS logging help" className="mx-4 my-3 rounded border border-gray-700 px-3 py-2 text-xs text-gray-400">
-        <p>No parsed DNS query records match this time window. Firewall flows on port 53 do not contain the queried domain names.</p>
-        <p className="mt-1">Gateway DNS flow logging alone does not confirm DNS query logging or export. Check the time range and the resolver's query-log settings; a resolver query-log integration may be needed.{' '}
-          <a className="text-teal-400 underline hover:text-teal-300" href="https://github.com/gzeoneth/UniFi-Insights-Plus/blob/gzeon/insights-improvements/docs/dns-logging.md" target="_blank" rel="noreferrer">DNS logging guide</a>
-        </p>
-      </aside>}
-
-      {/* Log table */}
-      <div className="flex-1 relative overflow-hidden">
-        <div className="h-full overflow-auto" ref={scrollRef}>
-          <LogTable onHideAllow={row => openDraft(row, filters)} logs={data.data} loading={loading} expandedId={expandedId} detailedLog={detailedLog} onToggleExpand={handleToggleExpand} hiddenColumns={hiddenColumns} uiSettings={uiSettings} />
+      <div className="log-card">
+        <div className="log-filters">
+          {drillContext && <div className="log-drill">
+            <span>Opened from {drillContext}</span>
+            <button type="button" onClick={clearDrill} aria-label="Return to previous view"><X size={16} aria-hidden="true" /></button>
+          </div>}
+          <FilterBar filters={filters} onChange={handleFilterChange} maxFilterDays={maxFilterDays} prefetchedInterfaces={prefetchedInterfaces} hiddenLogTypes={hiddenLogTypes} />
+          <FieldFilters compact filters={filters} onChange={handleFilterChange} presets={LOG_PRESETS} onPresetSelect={handlePresetSelect} profileApplied={!!excludeGroups} />
+          {!loading && <ExclusionCounts counts={data.view_counts} unknown={Boolean(excludeGroups)} />}
         </div>
-        {showScrollTop && (
-          <button
-            onClick={() => scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
-            className="absolute bottom-4 right-4 z-20 w-8 h-8 rounded-full bg-gray-800 border border-gray-700 text-gray-400 hover:text-gray-200 hover:bg-gray-700 transition-colors shadow-lg flex items-center justify-center"
-            title="Scroll to top"
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M5 15l7-7 7 7" />
-            </svg>
-          </button>
-        )}
-      </div>
+        {loadError && <div className="log-alert" role="alert">
+          <p>{loadError}</p>
+          {data.data.length > 0 && <span>Showing the last successful update.</span>}
+          <button type="button" className="log-tool" onClick={poll.retry}>Retry</button>
+        </div>}
 
-      {/* Pagination */}
-      <Pagination
-        page={page}
-        pages={data.pages}
-        total={data.total}
-        rowCount={data.data.length}
-        hasMore={data.has_more ?? (data.pages != null && page < data.pages)}
-        cursorMode={cursorMode}
-        loading={loading}
-        perPage={filters.per_page}
-        onPerPageChange={handlePerPageChange}
-        onChange={handlePageChange}
-        version={version}
-        latestRelease={latestRelease}
-      />
+        {/* Log table */}
+        <div className="flex-1 min-h-0 relative overflow-hidden">
+          <div className="log-scroller" ref={scrollRef}>
+            {showDnsHelp ? <aside aria-label="DNS logging help" className="mx-4 my-3 rounded border border-gray-700 px-3 py-2 text-xs text-gray-400">
+              <p>No parsed DNS query records match this time window. Firewall flows on port 53 do not contain the queried domain names.</p>
+              <p className="mt-1">Gateway DNS flow logging alone does not confirm DNS query logging or export. Check the time range and the resolver's query-log settings. A resolver query-log integration may be needed.{' '}
+                <a className="text-teal-400 underline hover:text-teal-300" href="https://github.com/gzeoneth/UniFi-Insights-Plus/blob/gzeon/insights-improvements/docs/dns-logging.md" target="_blank" rel="noreferrer">DNS logging guide</a>
+              </p>
+            </aside> :
+            <LogTable onHideAllow={handleHideAllow} logs={data.data} loading={loading} failed={!!loadError}
+              expandedId={expandedId} onToggleExpand={handleToggleExpand} hiddenColumns={hiddenColumns}
+              uiSettings={uiSettings} scrollRef={scrollRef} sort={filters.sort} order={filters.order} onSort={handleSort} />}
+          </div>
+          {showScrollTop && !loading && <button type="button" className="log-tool log-top" aria-label="Scroll to top"
+            onClick={() => scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}>
+            <ArrowUp size={17} aria-hidden="true" />
+          </button>}
+        </div>
+
+        {/* Pagination */}
+        <Pagination
+          page={page}
+          pages={data.pages}
+          total={data.total}
+          rowCount={data.data.length}
+          hasMore={data.has_more ?? (data.pages != null && page < data.pages)}
+          cursorMode={cursorMode}
+          loading={loading}
+          failed={!!loadError && !poll.data}
+          perPage={filters.per_page}
+          onPerPageChange={handlePerPageChange}
+          onChange={handlePageChange}
+          version={version}
+          latestRelease={latestRelease}
+        />
+      </div>
+      {expandedId != null && <LogEventDialog rows={data.data} selectedId={expandedId} detail={detail}
+        onSelect={setExpandedId} onRetry={() => setDetailRequest(value => value + 1)} hiddenColumns={hiddenColumns} />}
     </div>
   )
 }

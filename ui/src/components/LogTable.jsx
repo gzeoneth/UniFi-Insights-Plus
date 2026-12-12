@@ -1,356 +1,181 @@
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDown, ArrowUp, ArrowRightLeft, ChevronRight, EyeOff, Inbox, MoveRight, ShieldCheck, Undo2 } from 'lucide-react'
 import { ruleExclusionGroup } from './ExclusionProfiles'
-import React from 'react'
 import {
   formatTime, formatDateShort, FlagIcon, countryName, getInterfaceName, formatServiceName, resolveIpSublines,
-  normalizeRuleDesc, LOG_TYPE_STYLES, ACTION_STYLES,
-  DIRECTION_ICONS, DIRECTION_COLORS, decodeThreatCategories,
+  normalizeRuleDesc, decodeThreatCategories,
 } from '../utils'
 import { getThreatLevel } from '../lib/threatPresentation'
-import LogDetail from './LogDetail'
 import IPCell from './IPCell'
 import { PORT_SERVICE_DESCRIPTION } from '../lib/identityPresentation'
 
-// UniFi firewall icon (brick-wall pattern, fill-based)
-const UNIFI_FIREWALL_ICON = (
-  <path fillRule="evenodd" clipRule="evenodd" d="M8 5h4v2H8V5Zm5 2V5h4v2h-4Zm5 0h2V5h-2v2ZM7 5H4v2h3V5ZM4 8h1v2H4V8Zm2 2V8h4v2H6Zm5 0h4V8h-4v2Zm5 0V8h4v2h-4ZM3 7v12a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v2Zm5 6v-2h4v2H8Zm5 0v-2h4v2h-4Zm5 0v-2h2v2h-2ZM7 11H4v2h3v-2Zm-3 8v-2h3v2H4Zm4 0v-2h4v2H8Zm10 0h2v-2h-2v2Zm-1 0v-2h-4v2h4Zm3-5v2h-4v-2h4Zm-5 0v2h-4v-2h4Zm-5 0v2H6v-2h4Zm-5 0v2H4v-2h1Z" fill="currentColor" />
-)
+const TYPE = { firewall: 'Firewall', dhcp: 'DHCP', dns: 'DNS', wifi: 'Wi-Fi', system: 'System', ids: 'IDS' }
+const DIRECTION = { inbound: ArrowDown, outbound: ArrowUp, inter_vlan: ArrowRightLeft, nat: Undo2, vpn: ShieldCheck }
+const EMPTY = new Set()
+const OVERSCAN = 8
 
-// Firewall action color
-const FIREWALL_ACTION_COLORS = {
-  block:    'text-red-400',
-  allow:    'text-emerald-400',
-  redirect: 'text-amber-400',
+// Desktop and compact rows use fixed heights. Details open separately, so
+// switching events never changes the scroll range or the current row offset.
+function useRowWindow(scrollRef, count) {
+  const [range, setRange] = useState({ start: 0, end: 32, height: 58 })
+  const windowed = count > 32
+  useLayoutEffect(() => {
+    const el = scrollRef?.current
+    if (!el || !windowed) return
+    let height
+    const update = () => {
+      const first = Math.floor(el.scrollTop / height)
+      const start = Math.max(0, Math.min(first - OVERSCAN, count - 1))
+      const end = first + Math.ceil(el.clientHeight / height) + OVERSCAN + 1
+      setRange(old => old.start === start && old.end === end && old.height === height ? old : { start, end, height })
+    }
+    const measure = () => {
+      height = parseFloat(getComputedStyle(el).getPropertyValue('--log-row-height')) || 58
+      update()
+    }
+    measure()
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null
+    observer?.observe(el)
+    el.addEventListener('scroll', update, { passive: true })
+    return () => { observer?.disconnect(); el.removeEventListener('scroll', update) }
+  }, [windowed, count, scrollRef])
+  return windowed && scrollRef ? { ...range, end: Math.min(count, range.end) } : { start: 0, end: count, height: 0 }
 }
 
-// Non-firewall mobile type icons (Lucide SVG paths, stroke-based)
-const LOG_TYPE_ICON_PATHS = {
-  dns:      <><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></>,
-  dhcp:     <><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></>,
-  wifi:     <><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></>,
-  ids:      <><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><path d="M12 16h.01"/></>,
-  system:   <><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></>,
+function columns(hidden) {
+  return [
+    ['time', 'Time'], ['event', 'Event'], ['source', 'Source'], ['direction', 'Direction'], ['destination', 'Destination'],
+    ['service', hidden.has('proto') ? 'Service' : 'Service / Proto'], ['network', 'Network'],
+    !hidden.has('rule') && ['rule', 'Rule / Info'],
+    (!hidden.has('asn') || !hidden.has('country')) && ['origin', hidden.has('country') ? 'ASN' : hidden.has('asn') ? 'Country' : 'Country / ASN'],
+    (!hidden.has('threat') || !hidden.has('categories')) && ['reputation', hidden.has('threat') ? 'Categories' : 'AbuseIPDB'],
+  ].filter(Boolean)
 }
 
-const LOG_TYPE_ICON_COLORS = {
-  dns:      'text-violet-400',
-  dhcp:     'text-cyan-400',
-  wifi:     'text-gray-400',
-  ids:      'text-red-400',
-  system:   'text-gray-300',
-}
+const LogRow = memo(function LogRow({ log, index, isExpanded, onToggle, hidden, uiSettings, onHideAllow }) {
+  const firewall = log.log_type === 'firewall'
+  const action = log.rule_action || log.dhcp_event || log.wifi_event || (firewall ? 'unknown' : '')
+  const type = log.event_source === 'unifi_ips' ? 'UniFi IPS' : TYPE[log.log_type] || log.log_type
+  const Direction = DIRECTION[log.direction] || MoveRight
+  const info = log.ips_signature || (firewall ? (normalizeRuleDesc(log.rule_desc) || log.rule_name)
+    : (log.dns_query || log.hostname || log.wifi_event))
+  const show = key => !hidden.has(key)
+  const countryDisplay = uiSettings?.ui_country_display || 'flag_name'
+  const { srcSubline, dstSubline } = uiSettings?.ui_ip_subline === 'asn_or_abuse' ? resolveIpSublines(log) : {}
+  const highlight = uiSettings?.ui_block_highlight !== 'off' && log.rule_action === 'block'
+    && (log.threat_score ?? 0) >= (uiSettings?.ui_block_highlight_threshold ?? 0)
+  const level = getThreatLevel(log.threat_score)
+  const categories = decodeThreatCategories(log.threat_categories)
+  const networkIn = log.interface_in ? getInterfaceName(log.interface_in) : log.interface_out ? 'Gateway' : '—'
+  const networkOut = log.interface_out ? getInterfaceName(log.interface_out) : null
+  return <tr className={'log-row' + (highlight ? ' log-blocked' : '')} aria-rowindex={index + 2}
+    data-active={isExpanded} onClick={() => onToggle(log.id)}>
+    <td className="log-time">
+      <button type="button" data-index={index} aria-label={'View event ' + log.id} aria-haspopup="dialog" aria-expanded={isExpanded}>
+        <ChevronRight size={14} aria-hidden="true" />
+        <time dateTime={log.timestamp}>{formatTime(log.timestamp)}<small>{formatDateShort(log.timestamp)}</small></time>
+      </button>
+    </td>
+    <td className="log-event">
+      {show('threat') && log.threat_score > 0 && <span className="log-risk-compact" title="AbuseIPDB score">{log.threat_score}%</span>}
+      {action && <span className="log-action" data-action={action} title={action}>{action}</span>}
+      <span className={action ? 'log-sub' : ''}>{type}</span>
+    </td>
+    <td className="log-source">
+      <IPCell ip={log.src_ip} port={log.src_port} deviceName={log.src_device_name} identitySource={log.src_identity_source}
+        vlan={log.src_device_vlan} networkLabel={log.src_device_network} subline={srcSubline} />
+    </td>
+    <td className="log-direction" title={log.direction}>
+      <Direction size={15} aria-hidden="true" /><span className="sr-only">{log.direction}</span>
+    </td>
+    <td className="log-destination">
+      <IPCell ip={log.dst_ip} port={log.dst_port} deviceName={log.dst_device_name} identitySource={log.dst_identity_source}
+        vlan={log.dst_device_vlan} networkLabel={log.dst_device_network} subline={dstSubline} />
+    </td>
+    <td className="log-service" title={PORT_SERVICE_DESCRIPTION}>
+      <span>{formatServiceName(log.service_name)}</span>
+      {show('proto') && log.protocol && <small>{log.protocol.toUpperCase()}</small>}
+    </td>
+    <td className="log-network" title={[networkIn, networkOut].filter(Boolean).join(' → ')}>
+      <span>{networkIn}</span>{networkOut && <small>→ {networkOut}</small>}
+    </td>
+    {show('rule') && <td className="log-rule">
+      <div className="flex items-center gap-1">
+        <span className="truncate" title={info}>{info || '—'}</span>
+        {onHideAllow && ruleExclusionGroup(log) && <button type="button" title="Hide matching allow events"
+          aria-label="Hide matching allow events" onClick={e => { e.stopPropagation(); onHideAllow(log) }}>
+          <EyeOff size={14} aria-hidden="true" />
+        </button>}
+      </div>
+    </td>}
+    {(show('country') || show('asn')) && <td className="log-origin">
+      {show('country') && <span title={countryName(log.geo_country)}>
+        {log.geo_country && countryDisplay !== 'name_only' && <FlagIcon code={log.geo_country} />}
+        {(!log.geo_country || countryDisplay !== 'flag_only') && (log.geo_country || '—')}
+      </span>}
+      {show('asn') && <small title={log.asn_name}>{log.asn_name || '—'}</small>}
+    </td>}
+    {(show('threat') || show('categories')) && <td className="log-reputation">
+      {show('threat') && <span title={categories || undefined}>
+        {level ? <><i className={level.dot} />{log.threat_score}%</> : '—'}
+      </span>}
+      {show('categories') && categories && <small title={categories}>{categories}</small>}
+    </td>}
+  </tr>
+})
 
-// Mobile action abbreviations for non-firewall logs
-const MOBILE_ACTION_LABELS = {
-  DHCPACK:       'ACK',
-  DHCPDISCOVER:  'DISC',
-  DHCPREQUEST:   'REQ',
-  DHCPOFFER:     'OFR',
-  associated:    'ASSOC',
-  disassociated: 'DISSOC',
-}
+function LogTable({ logs, loading, failed, expandedId, onToggleExpand, hiddenColumns = EMPTY, uiSettings, onHideAllow, scrollRef, onSort, sort, order }) {
+  const hidden = useMemo(() => uiSettings?.ui_ip_subline === 'asn_or_abuse'
+    ? new Set([...hiddenColumns, 'asn']) : hiddenColumns, [hiddenColumns, uiSettings?.ui_ip_subline])
+  const cols = columns(hidden)
+  const tableRef = useRef(null)
+  const { start, end, height } = useRowWindow(scrollRef, logs.length)
+  const pad = size => size > 0 ? <tr aria-hidden="true"><td colSpan={cols.length} style={{ height: size * height }} /></tr> : null
 
-function ThreatBadge({ score, categories }) {
-  const level = getThreatLevel(score)
-  if (!level) return <span className="text-gray-700">—</span>
-
-  const catText = decodeThreatCategories(categories)
-
-  return (
-    <span className="inline-flex items-center gap-1" title={catText || `Threat score: ${score}%`}>
-      <span className={`w-1.5 h-1.5 rounded-full ${level.dot}`} />
-      <span className="text-gray-300">{score}</span>
-    </span>
-  )
-}
-
-function NetworkPath({ ifaceIn, ifaceOut }) {
-  if (!ifaceIn && !ifaceOut) return <span className="text-gray-700">—</span>
-
-  if (!ifaceOut) {
-    return <span className="text-gray-200">{getInterfaceName(ifaceIn)}</span>
+  // Keep keyboard navigation across the window boundary without making every
+  // off-screen row part of the DOM.
+  const onKeyDown = event => {
+    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
+    const index = Number(event.target.dataset.index)
+    if (!Number.isInteger(index)) return
+    const target = event.key === 'Home' ? 0 : event.key === 'End' ? logs.length - 1
+      : index + (event.key === 'ArrowUp' ? -1 : 1)
+    if (target < 0 || target >= logs.length) return
+    event.preventDefault()
+    const focusRow = () => tableRef.current?.querySelector('[data-index="' + target + '"]')?.focus()
+    if (target < start || target >= end) {
+      scrollRef.current.scrollTop = target * height
+      requestAnimationFrame(() => requestAnimationFrame(focusRow))
+    } else focusRow()
   }
 
-  return (
-    <span className="inline-flex items-center gap-1">
-      <span className={ifaceIn ? 'text-gray-200' : 'text-gray-400 italic'}>{ifaceIn ? getInterfaceName(ifaceIn) : 'Gateway'}</span>
-      <span className="text-gray-500">→</span>
-      <span className="text-gray-200">{getInterfaceName(ifaceOut)}</span>
-    </span>
-  )
+  if (loading) return <div className="log-skeleton" role="status">
+    <span className="sr-only">Loading events</span>
+    {Array.from({ length: 10 }, (_, i) => <div key={i}><span /><span /><span /><span /></div>)}
+  </div>
+  if (!logs.length) return failed ? null : <div className="log-empty" role="status">
+    <Inbox size={26} aria-hidden="true" />
+    <strong>No matching events</strong>
+    <p>Try a wider time range or clear a filter. Check gateway logging if you expected traffic here.</p>
+  </div>
+
+  return <table ref={tableRef} className="log-table" aria-label="Log events" aria-rowcount={logs.length + 1} onKeyDown={onKeyDown}>
+    <thead><tr aria-rowindex="1">
+      {cols.map(([key, label]) => <th key={key} scope="col" aria-label={label} className={'log-' + key}
+        aria-sort={key === 'time' && sort === 'timestamp' ? (order === 'asc' ? 'ascending' : 'descending') : undefined}>
+        {key === 'time' && onSort ? <button type="button" onClick={onSort} title="Reverse chronological order">
+          Time {order === 'asc' ? <ArrowUp size={13} aria-hidden="true" /> : <ArrowDown size={13} aria-hidden="true" />}
+        </button> : key === 'direction' ? <span className="sr-only">{label}</span> : label}
+      </th>)}
+    </tr></thead>
+    <tbody>
+      {pad(start)}
+      {logs.slice(start, end).map((log, offset) => <LogRow key={log.id} log={log} index={start + offset}
+        isExpanded={expandedId === log.id} onHideAllow={onHideAllow} onToggle={onToggleExpand}
+        hidden={hidden} uiSettings={uiSettings} />)}
+      {pad(logs.length - end)}
+    </tbody>
+  </table>
 }
 
-function LogRow({ log, isExpanded, detailedLog, onToggle, hiddenColumns, colCount, uiSettings, onHideAllow }) {
-  const actionStyle = ACTION_STYLES[log.rule_action || log.dhcp_event || log.wifi_event] || ''
-  const typeStyle = LOG_TYPE_STYLES[log.log_type] || LOG_TYPE_STYLES.system
-  const dirIcon = DIRECTION_ICONS[log.direction] || ''
-  const dirColor = DIRECTION_COLORS[log.direction] || 'text-gray-500'
-
-  const infoText = log.log_type === 'firewall'
-    ? (normalizeRuleDesc(log.rule_desc) || log.rule_name || '—')
-    : (log.dns_query || log.hostname || log.wifi_event || '—')
-
-  const infoTitle = log.log_type === 'firewall'
-    ? (normalizeRuleDesc(log.rule_desc) || log.rule_name || '')
-    : infoText
-
-  const show = (key) => !hiddenColumns.has(key)
-  const countryDisplay = uiSettings?.ui_country_display || 'flag_name'
-  const ipSubline = uiSettings?.ui_ip_subline === 'asn_or_abuse'
-  const { srcSubline, dstSubline } = ipSubline ? resolveIpSublines(log) : { srcSubline: null, dstSubline: null }
-
-  const highlightBlock = uiSettings?.ui_block_highlight !== 'off'
-    && log.rule_action === 'block'
-    && (log.threat_score ?? 0) >= (uiSettings?.ui_block_highlight_threshold ?? 0)
-
-  return (
-    <>
-      <tr
-        onClick={onToggle}
-        className={`cursor-pointer transition-colors hover:bg-gray-800/30 ${
-          isExpanded ? 'expanded-row' : 'border-b border-gray-800/50'
-        } ${highlightBlock ? 'bg-red-950/10' : ''}`}
-      >
-        {/* Time */}
-        <td className="px-3 py-1.5 whitespace-nowrap">
-          <div className="text-[13px] text-gray-400 font-light">{formatTime(log.timestamp)}</div>
-          <div className="text-[11px] font-bold text-white">{formatDateShort(log.timestamp)}</div>
-        </td>
-
-        {/* Type — desktop only */}
-        <td className="hidden sm:table-cell px-2 py-1.5">
-          <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase border ${typeStyle}`}>
-            {log.log_type}
-          </span>
-        </td>
-
-        {/* Action (combined Type + Action on mobile) */}
-        <td className="px-1 sm:px-2 py-1.5 text-center sm:text-left">
-          {/* Desktop: action badge */}
-          {log.log_type === 'firewall' && log.rule_action == null ? (
-            <span className="hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase border border-gray-600 bg-gray-800/50 text-gray-400">
-              unknown
-            </span>
-          ) : (log.rule_action || log.dhcp_event || log.wifi_event) ? (
-            <span className={`hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase border ${actionStyle}`}>
-              {log.rule_action || log.dhcp_event || log.wifi_event}
-            </span>
-          ) : (
-            <span className="hidden sm:inline-block text-gray-700 text-[12px]">—</span>
-          )}
-          {/* Mobile: combined type + action icon */}
-          <span className="sm:hidden inline-flex items-center justify-center gap-1">
-            {log.log_type === 'firewall' ? (
-              log.rule_action === 'block' || log.rule_action === 'allow' ? (
-                <>
-                  <svg className={`w-5 h-5 ${FIREWALL_ACTION_COLORS[log.rule_action]}`}
-                       viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    {UNIFI_FIREWALL_ICON}
-                  </svg>
-                  <span className="sr-only">Firewall {log.rule_action}</span>
-                </>
-              ) : log.rule_action == null ? (
-                <>
-                  <svg className="w-5 h-5 text-gray-500"
-                       viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    {UNIFI_FIREWALL_ICON}
-                  </svg>
-                  <span className="sr-only">Firewall unknown</span>
-                </>
-              ) : (
-                <>
-                  <svg className="w-4 h-4 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <polyline points="15 10 20 15 15 20"/>
-                    <path d="M4 4v7a4 4 0 0 0 4 4h12"/>
-                  </svg>
-                  <span className="sr-only">Firewall {log.rule_action || 'redirect'}</span>
-                </>
-              )
-            ) : (
-              <>
-                {LOG_TYPE_ICON_PATHS[log.log_type] && (
-                  <svg className={`w-3.5 h-3.5 ${LOG_TYPE_ICON_COLORS[log.log_type] || 'text-gray-400'}`}
-                       viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    {LOG_TYPE_ICON_PATHS[log.log_type]}
-                  </svg>
-                )}
-                {(log.dhcp_event || log.wifi_event) && (
-                  <span className="text-[9px] font-semibold text-gray-400 uppercase">
-                    {MOBILE_ACTION_LABELS[log.dhcp_event || log.wifi_event] || log.dhcp_event || log.wifi_event}
-                  </span>
-                )}
-                {!log.dhcp_event && !log.wifi_event && (
-                  <span className="sr-only">{log.log_type}</span>
-                )}
-              </>
-            )}
-          </span>
-        </td>
-
-        {/* Source */}
-        <td className="px-2 py-1.5 text-[13px] whitespace-nowrap max-w-[120px] sm:max-w-[180px] truncate">
-          <IPCell ip={log.src_ip} port={log.src_port} deviceName={log.src_device_name} identitySource={log.src_identity_source} vlan={log.src_device_vlan} networkLabel={log.src_device_network} subline={srcSubline} />
-        </td>
-
-        {/* Direction */}
-        <td className={`px-1.5 py-1.5 text-center text-sm ${dirColor}`} title={log.direction}>
-          {dirIcon}
-        </td>
-
-        {/* Destination */}
-        <td className="px-2 py-1.5 text-[13px] whitespace-nowrap max-w-[120px] sm:max-w-[180px] truncate">
-          <IPCell ip={log.dst_ip} port={log.dst_port} deviceName={log.dst_device_name} identitySource={log.dst_identity_source} vlan={log.dst_device_vlan} networkLabel={log.dst_device_network} subline={dstSubline} />
-        </td>
-
-        {/* Country */}
-        {show('country') && (
-          <td className="px-1 sm:px-2 py-1.5 text-[13px] whitespace-nowrap text-center" title={countryName(log.geo_country)}>
-            {log.geo_country ? (
-              <span className="inline-flex items-center justify-center gap-1">
-                {countryDisplay !== 'name_only' && <FlagIcon code={log.geo_country} />}
-                {countryDisplay !== 'flag_only' && (
-                  <span className="text-gray-400">{log.geo_country}</span>
-                )}
-              </span>
-            ) : (
-              <span className="text-gray-700">—</span>
-            )}
-          </td>
-        )}
-
-        {/* ASN */}
-        {show('asn') && (
-          <td className="px-2 py-1.5 text-[12px] text-gray-400 whitespace-nowrap sm:max-w-[150px] sm:truncate" title={log.asn_name || ''}>
-            {log.asn_name || '—'}
-          </td>
-        )}
-
-        {/* Network Path */}
-        <td className="px-2 py-1.5 text-[12px] whitespace-nowrap">
-          <NetworkPath ifaceIn={log.interface_in} ifaceOut={log.interface_out} />
-        </td>
-
-        {/* Protocol */}
-        {show('proto') && (
-          <td className="hidden sm:table-cell px-2 py-1.5 text-[13px] text-gray-400 uppercase">
-            {log.protocol || '—'}
-          </td>
-        )}
-
-        {/* Service */}
-        <td className="hidden sm:table-cell px-2 py-1.5 text-[12px] text-gray-400" title={PORT_SERVICE_DESCRIPTION}>
-          {formatServiceName(log.service_name)}
-        </td>
-
-        {/* Rule / Info */}
-        {show('rule') && (
-          <td className="px-2 py-1.5 text-[12px] text-gray-400 whitespace-nowrap sm:max-w-[180px] sm:truncate" title={infoTitle}>
-            {infoText}
-            {onHideAllow && ruleExclusionGroup(log) && <button className="block text-xs text-blue-300" onClick={e => { e.stopPropagation(); onHideAllow(log) }}>Hide matching allow events</button>}
-          </td>
-        )}
-
-        {/* AbuseIPDB */}
-        {show('threat') && (
-          <td className="px-2 py-1.5 text-[13px] text-center">
-            <ThreatBadge score={log.threat_score} categories={log.threat_categories} />
-          </td>
-        )}
-
-        {/* Threat Categories */}
-        {show('categories') && (
-          <td className="px-2 py-1.5 text-[11px] text-purple-400/70 whitespace-nowrap sm:max-w-[180px] sm:truncate" title={decodeThreatCategories(log.threat_categories) || ''}>
-            {decodeThreatCategories(log.threat_categories) || <span className="text-gray-700">—</span>}
-          </td>
-        )}
-      </tr>
-
-      {isExpanded && (
-        <tr className="expanded-detail">
-          <td colSpan={colCount}>
-            <LogDetail log={detailedLog || log} hiddenColumns={hiddenColumns} />
-          </td>
-        </tr>
-      )}
-    </>
-  )
-}
-
-export default function LogTable({ logs, loading, expandedId, detailedLog, onToggleExpand, hiddenColumns = new Set(), uiSettings, onHideAllow }) {
-
-  // Auto-hide ASN column when IP subline is enabled
-  const effectiveHidden = uiSettings?.ui_ip_subline === 'asn_or_abuse'
-    ? new Set([...hiddenColumns, 'asn'])
-    : hiddenColumns
-
-  const allColumns = [
-    { key: 'timestamp', label: 'Time', className: 'w-20' },
-    { key: 'log_type', label: 'Type', className: 'hidden sm:table-cell sm:w-20' },
-    { key: 'action', label: 'Action', className: 'w-10 sm:w-20' },
-    { key: 'src', label: 'Source', className: 'w-32 sm:w-40' },
-    { key: 'dir', label: '', className: 'w-6' },
-    { key: 'dst', label: 'Destination', className: 'w-32 sm:w-40' },
-    { key: 'country', label: 'Country', className: 'w-16 text-center' },
-    { key: 'asn', label: 'ASN', className: 'w-36' },
-    { key: 'network', label: 'Network', className: 'w-28' },
-    { key: 'proto', label: 'Proto', className: 'hidden sm:table-cell sm:w-12' },
-    { key: 'service', label: 'Service', className: 'hidden sm:table-cell sm:w-28' },
-    { key: 'rule', label: 'Rule / Info', className: 'w-48' },
-    { key: 'threat', label: 'AbuseIPDB', className: 'w-20' },
-    { key: 'categories', label: 'Categories', className: 'w-40' },
-  ]
-
-  const visibleColumns = allColumns.filter(col => !effectiveHidden.has(col.key))
-  const colCount = visibleColumns.length
-
-  return (
-    <div>
-      <table className="w-full text-left">
-        <thead className="sticky top-0 z-10">
-          <tr className="bg-gray-950">
-            {visibleColumns.map(col => (
-              <th
-                key={col.key}
-                className={`px-2 py-2 text-[12px] text-gray-400 font-medium uppercase tracking-wider ${col.className}`}
-              >
-                {col.label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {loading ? (
-            [...Array(12)].map((_, i) => (
-              <tr key={i} className="animate-pulse border-b border-gray-800/50">
-                {visibleColumns.map(col => (
-                  <td key={col.key} className="px-2 py-2.5">
-                    <div className="h-3 bg-gray-800 rounded w-3/4" />
-                  </td>
-                ))}
-              </tr>
-            ))
-          ) : logs.length === 0 ? (
-            <tr>
-              <td colSpan={colCount} className="text-center py-12 text-gray-500 text-sm">
-                No logs match current filters. Try a wider time range or check that syslog logging is enabled for this traffic on your gateway.
-              </td>
-            </tr>
-          ) : (
-            logs.map(log => (
-              <LogRow
-                key={log.id}
-                log={log}
-                onHideAllow={onHideAllow}
-                isExpanded={expandedId === log.id}
-                detailedLog={expandedId === log.id ? detailedLog : null}
-                onToggle={() => onToggleExpand(log.id)}
-                hiddenColumns={effectiveHidden}
-                colCount={colCount}
-                uiSettings={uiSettings}
-              />
-            ))
-          )}
-        </tbody>
-      </table>
-    </div>
-  )
-}
+export default memo(LogTable)

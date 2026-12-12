@@ -287,6 +287,12 @@
 
   // ── Activate / Deactivate ────────────────────────────────────────────────
 
+  function signalVisibility(visible) {
+    if (iframeLoaded && iframe?.contentWindow) {
+      iframe.contentWindow.postMessage({ type: 'uli-visibility', visible }, logInsightOrigin);
+    }
+  }
+
   function activateEmbed() {
     if (isActive) return;
 
@@ -303,6 +309,7 @@
     }
 
     iframeContainer.style.display = 'block';
+    signalVisibility(true);
     syncTabStyling();
     isActive = true;
     lastUrl = location.href;
@@ -311,6 +318,7 @@
   function deactivateEmbed() {
     if (!isActive) return;
     if (iframeContainer) iframeContainer.style.display = 'none';
+    signalVisibility(false);
     restoreTabStyling();
     capturedActiveTab = null;
     isActive = false;
@@ -420,6 +428,7 @@
 
     iframe.addEventListener('load', () => {
       iframeLoaded = true;
+      signalVisibility(isActive);
       if (pendingNavigate && iframe.contentWindow) {
         iframe.contentWindow.postMessage({ type: 'uli-navigate', hash: pendingNavigate }, logInsightOrigin);
         pendingNavigate = null;

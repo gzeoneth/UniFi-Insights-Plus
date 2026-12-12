@@ -175,6 +175,26 @@ def test_exact_scope_nulls_security_and_or_groups(pg_scope):
     assert 6 not in visible_ids(connection, [], ' AND '.join(rules), params)
 
 
+def test_csv_spans_multiple_cursor_fetches_preserving_rows_and_limit(pg_scope):
+    import csv
+    import io
+    conn, client = pg_scope
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO logs(id,hostname,timestamp,rule_name,rule_desc,raw_log)
+            SELECT n, 'example-csv', now() - n * interval '1 second',
+                   'entry-' || n, repeat('測試', 80), 'synthetic'
+            FROM generate_series(11, 2150) AS n""")
+    conn.commit()
+    response = client.get('/api/export', params={'rule_name': 'entry-', 'limit': 2049})
+    assert response.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(response.content.decode('utf-8'))))
+    assert [row['rule_name'] for row in rows] == [f'entry-{n}' for n in range(11, 2060)]
+    assert all(row['rule_desc'] == '測試' * 80 and 'raw_log' not in row for row in rows)
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM pg_cursors WHERE name LIKE 'export_%'")
+        assert cur.fetchone()[0] == 0
+
+
 @pytest.mark.parametrize('raw', [
     'CEF:0|Ubiquiti|UniFi Network|1|201|Threat Detected and Blocked|7|act=blocked',
     'CEF:0|Ubiquiti|UniFi Network|1|201|Threat Prevented|7|act=blocked',

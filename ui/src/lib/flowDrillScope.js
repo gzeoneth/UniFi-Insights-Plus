@@ -28,6 +28,6 @@ export function flowDrillScope(drill) {
     protocol: drill.protocol || null,
     rule_action: drill.rule_action || null,
     direction: drill.direction || null,
-    log_type: 'firewall',
+    log_type: drill.log_type === null ? null : 'firewall',
   }
 }

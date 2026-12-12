@@ -522,7 +522,7 @@ def validate_view_filters(filters: dict) -> str | None:
 
 # ── CSV export sanitization ─────────────────────────────────────────────────
 
-_CSV_FORMULA_PREFIXES = ('=', '+', '@', ';', '\t', '\r', '\n', '\0')
+_CSV_FORMULA_PREFIXES = frozenset(('=', '+', '@', ';', '\t', '\r', '\n', '\0'))
 
 
 def sanitize_csv_cell(value: str) -> str:

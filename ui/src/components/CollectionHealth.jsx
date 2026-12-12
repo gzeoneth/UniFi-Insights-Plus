@@ -49,11 +49,19 @@ function Metric({ label, value, detail, state }) {
 const fetchDatabaseHealth = (_params, options) => apiFetch('/api/health', options)
 const fetchReceiverHealth = (_params, options) => apiFetch('/api/health/ingest', options)
 
-export default function CollectionHealth() {
+export default function CollectionHealth({ databasePoll }) {
+  return databasePoll ? <ReceiverHealth databasePoll={databasePoll} /> : <StandaloneHealth />
+}
+
+function StandaloneHealth() {
+  const databasePoll = useSerializedPoll({ params: {}, fetcher: fetchDatabaseHealth, intervalMs: 60000 })
+  return <ReceiverHealth databasePoll={databasePoll} />
+}
+
+function ReceiverHealth({ databasePoll }) {
   // PostgreSQL can be the stalled component. Its slower summary must never
   // hold up current receiver metrics or the next receiver-only refresh.
   const collectorPoll = useSerializedPoll({ params: {}, fetcher: fetchReceiverHealth, intervalMs: 10000 })
-  const databasePoll = useSerializedPoll({ params: {}, fetcher: fetchDatabaseHealth, intervalMs: 60000 })
   const health = databasePoll.error ? null : databasePoll.data
   const ingestion = collectorPoll.error ? null : collectorPoll.data
   const databaseError = Boolean(databasePoll.error)
@@ -87,7 +95,7 @@ export default function CollectionHealth() {
     <section aria-label="Collection health" className="border border-gray-800 rounded-lg p-4 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-sm font-semibold text-gray-200">Collection health</h2>
+          <h2 className="text-lg font-semibold text-gray-200">Collection health</h2>
           <p className="text-xs text-gray-500 mt-1">Current receiver session · refreshes while this tab is visible</p>
         </div>
         <button type="button" onClick={() => {
@@ -229,7 +237,7 @@ export default function CollectionHealth() {
         </div>
         <p className="text-xs text-gray-500 border-t border-gray-800 pt-3">
           Database rows: {health ? `approximately ${number(health.total_logs)}` : databasePoll.loading ? 'loading' : 'unavailable'}.
-          {' '}Database summary refreshes every minute; receiver metrics refresh independently every ten seconds.
+          {' '}Receiver metrics refresh every ten seconds, independently of the database summary.
           {' '}Counters reset when the receiver restarts. UDP cannot confirm every event sent by the gateway; packets lost before reaching this process are not counted.
         </p>
       </>}

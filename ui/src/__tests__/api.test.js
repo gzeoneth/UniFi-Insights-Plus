@@ -5,7 +5,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import {
-  fetchLogs,
+  fetchLogs, fetchSavedViews, deleteSavedView,
   fetchExclusionPreview,
   fetchIPPairs,
   fetchFlowGraph,
@@ -339,4 +339,19 @@ describe('fetchRetentionCleanupStatus', () => {
     expect(result.status).toBe('complete')
     expect(result.deleted_so_far).toBe(150)
   })
+})
+
+it('shares only concurrent saved view reads and invalidates the read on mutation', async () => {
+  let release
+  const response = { ok: true, json: async () => ({ views: [] }) }
+  vi.stubGlobal('fetch', vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    .mockResolvedValue(response))
+  const pending = fetchSavedViews()
+  expect(fetchSavedViews()).toBe(pending)
+  await deleteSavedView(5)
+  await fetchSavedViews()
+  release(response)
+  await pending
+  await fetchSavedViews()
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/api/views', '/api/views/5', '/api/views', '/api/views'])
 })

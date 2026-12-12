@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   fetchMcpSettings, updateMcpSettings,
   fetchMcpScopes, fetchMcpAudit,
@@ -76,8 +76,10 @@ export default function SettingsMCP() {
     return JSON.stringify(settings) !== JSON.stringify(draft)
   }, [settings, draft])
 
+  const requestId = useRef(0)
   useEffect(() => {
     reloadAll()
+    return () => { requestId.current++ }
   }, [])
 
   useEffect(() => {
@@ -93,19 +95,25 @@ export default function SettingsMCP() {
   }
 
   async function reloadAll() {
+    const request = ++requestId.current
+    setServerStatus(null)
     try {
       const [settingsData, scopesData, tokenErr] = await Promise.all([
         fetchMcpSettings(),
         fetchMcpScopes(),
         reloadTokens(),
       ])
+      if (request !== requestId.current) return
+      if (typeof settingsData?.enabled !== 'boolean' || !Array.isArray(scopesData?.scopes)) {
+        throw new Error('Incomplete settings')
+      }
       setSettings(settingsData)
       setDraft(settingsData)
       setOriginsText((settingsData.allowed_origins || []).join('\n'))
       setScopes(scopesData.scopes || [])
       if (tokenErr) setTokenStatus({ type: 'error', text: tokenErr })
-    } catch (e) {
-      setServerStatus({ type: 'error', text: e.message })
+    } catch {
+      if (request === requestId.current) setServerStatus({ type: 'error', text: 'Could not load MCP settings.' })
     }
   }
 
@@ -216,7 +224,13 @@ export default function SettingsMCP() {
   }
 
   if (!draft) {
-    return <div className="text-sm text-gray-400">Loading MCP settings...</div>
+    if (serverStatus?.type === 'error') return (
+      <div role="alert" className="flex items-center gap-3 text-sm">
+        {serverStatus.text}
+        <button type="button" className="console-button" onClick={reloadAll}>Retry</button>
+      </div>
+    )
+    return <div role="status" className="text-sm muted">Loading MCP settings…</div>
   }
 
   return (

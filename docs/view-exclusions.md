@@ -4,13 +4,13 @@ Use an exclusion profile to hide routine events while continuing to collect and 
 
 ## Create a profile
 
-1. Open **View exclusions → New profile**, or choose **Hide matching allow events** on a Log Stream or Rule Usage row that has a recorded rule and gateway hostname.
+1. Open **Exclusions → New profile** in the header, or choose **Hide matching allow events** on a Log Stream or Rule Usage row that has a recorded rule and gateway hostname.
 2. Review the conditions. Every condition in a group must match. An event is hidden if any group matches.
 3. Select **Preview matches** to see visible/hidden totals and up to five examples. The preview states its time window and whether it inherits the source view's filters. It predicts only that window, not future traffic.
-4. Apply the previewed profile for this session, or name it and select **Save as new profile and apply**. Editing conditions invalidates the preview.
+4. Apply the previewed profile in this browser, or name it and select **Save as new profile and apply**. Editing conditions invalidates the preview.
 5. Optionally choose **Make default in this browser**. Only the saved profile ID is stored in the browser. Other browsers do not inherit this preference.
 
-**Show all (ignore profile)** bypasses the active profile while preserving your other search and time filters. Delete a saved profile to remove it from the saved list, or clear the browser default to stop automatic loading. If a stored default is missing or cannot load, the app shows all events and reports the problem.
+**Show all (ignore profile)** bypasses the active profile while preserving your other search and time filters. Use **Remove from view** to stop applying the profile. Use **Delete profile → Confirm delete** to remove a saved definition. Clear the browser default separately if needed. If a stored default is missing or cannot load, the app shows all events and reports the problem.
 
 ## Scope and safety
 

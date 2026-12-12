@@ -22,6 +22,12 @@ describe('SecuritySummary', () => {
     expect(screen.queryByText('No IPS events in this time range.')).toBeNull()
     expect(screen.getByText('No parsed IPS signatures in this time range.')).toBeTruthy()
   })
+  it('keeps positive IPS counters distinct from missing signature details', async () => {
+    fetchSecuritySummary.mockResolvedValue({ ...summary, top_signatures: [] })
+    render(<SecuritySummary />)
+    await screen.findByText('Signature details unavailable for these IPS events.')
+    expect(screen.queryByText('No IPS events in this time range.')).toBeNull()
+  })
   it('shows IPS counts and signatures independently of IP reputation', async () => {
     fetchSecuritySummary.mockResolvedValue(summary)
     render(<SecuritySummary timeRange="7d" />)
@@ -38,7 +44,7 @@ describe('SecuritySummary', () => {
 
   it('distinguishes no events from a failed request and allows retry', async () => {
     fetchSecuritySummary.mockRejectedValueOnce(new Error('unavailable'))
-    fetchSecuritySummary.mockResolvedValueOnce({ ...summary, top_signatures: [] })
+    fetchSecuritySummary.mockResolvedValueOnce({ ...summary, ips_allowed: 0, ips_blocked: 0, ips_unknown: 0, top_signatures: [] })
     render(<SecuritySummary />)
     await screen.findByRole('alert')
     expect(screen.queryByText('No IPS events in this time range.')).toBeNull()

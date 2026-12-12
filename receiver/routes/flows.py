@@ -4,6 +4,7 @@ import ipaddress
 import logging
 from collections import defaultdict
 from datetime import datetime
+from heapq import nlargest
 from typing import Optional
 
 from fastapi import APIRouter, Query, HTTPException
@@ -40,19 +41,8 @@ MAX_LINKS = 400
 MIN_TOP_N = 3
 
 
-
-def _remap_top_n(grouped_rows, top_n):
-    """Pick top-N values per dimension and remap the rest to 'Other'.
-
-    Args:
-        grouped_rows: list of tuples (a, b, c, count) from single GROUP BY query.
-        top_n: number of top values to keep per dimension.
-
-    Returns:
-        list of (a, b, c, count) tuples with non-top values replaced by 'Other'
-        and re-aggregated.
-    """
-    # 1. Accumulate totals per dimension value
+def _rank_dimensions(grouped_rows, top_n):
+    """Rank each dimension once. Ties retain the database's first-seen order."""
     totals_a = defaultdict(int)
     totals_b = defaultdict(int)
     totals_c = defaultdict(int)
@@ -61,12 +51,13 @@ def _remap_top_n(grouped_rows, top_n):
         totals_b[row[1]] += row[3]
         totals_c[row[2]] += row[3]
 
-    # 2. Pick top N for each dimension
-    top_a = {v for v, _ in sorted(totals_a.items(), key=lambda x: -x[1])[:top_n]}
-    top_b = {v for v, _ in sorted(totals_b.items(), key=lambda x: -x[1])[:top_n]}
-    top_c = {v for v, _ in sorted(totals_c.items(), key=lambda x: -x[1])[:top_n]}
+    return [nlargest(top_n, totals, key=totals.get)
+            for totals in (totals_a, totals_b, totals_c)]
 
-    # 3. Remap non-top values to "Other" and re-aggregate
+
+def _remap_top_n(grouped_rows, rankings, top_n):
+    """Fold non-top values into Other while preserving first-seen order."""
+    top_a, top_b, top_c = (set(values[:top_n]) for values in rankings)
     final = defaultdict(int)
     for row in grouped_rows:
         a = row[0] if row[0] in top_a else 'Other'
@@ -74,11 +65,48 @@ def _remap_top_n(grouped_rows, top_n):
         c = row[2] if row[2] in top_c else 'Other'
         final[(a, b, c)] += row[3]
 
-    # Sort by count descending for deterministic Sankey layout ordering
-    return [(a, b, c, cnt) for (a, b, c), cnt in sorted(final.items(), key=lambda x: -x[1])]
+    return [(a, b, c, cnt) for (a, b, c), cnt in final.items()]
 
 
-def _build_sankey(rows, dims, requested_top_n, applied_top_n):
+def _bounded_sankey(cursor, dims, requested):
+    """Find the highest top-N within the display caps.
+
+    Every smaller ranking is a prefix of the original. Dropping a value only
+    merges nodes and links, so a failed size bounds all larger sizes as well.
+    Only two passes touch all SQL groups. Retries handle at most (N+1)^3
+    tuples, without sorting or recomputing ranks across the original history.
+    """
+    # An unnamed psycopg2 cursor already holds the result in libpq. Rewind
+    # that local result instead of retaining a second copy as Python tuples.
+    rankings = _rank_dimensions(cursor, requested)
+    if not rankings[0]:
+        return [], [], requested
+    cursor.scroll(0, mode='absolute')
+    compact = _remap_top_n(cursor, rankings, requested)
+    lower, upper = MIN_TOP_N, requested
+    size = requested
+    best = None
+    while lower <= upper:
+        rows = compact if size == requested else _remap_top_n(compact, rankings, size)
+        # Sort only the presentation copy. Retrying from frequency order
+        # would change the order of links tied after further merges.
+        nodes, links = _build_sankey(sorted(rows, key=lambda row: -row[3]), dims)
+        if len(nodes) <= MAX_NODES and len(links) <= MAX_LINKS:
+            best = nodes, links, size
+            lower = size + 1
+        else:
+            upper = size - 1
+        size = (lower + upper) // 2
+    if best is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Flow graph too dense even at top_n={MIN_TOP_N}. "
+                   "Try narrowing filters or changing dimensions."
+        )
+    return best
+
+
+def _build_sankey(rows, dims):
     """Convert remapped (a, b, c, count) tuples into nodes + links for Sankey."""
     node_values = {}  # id -> total value
     link_map = {}     # (source_id, target_id) -> value
@@ -111,8 +139,7 @@ def _build_sankey(rows, dims, requested_top_n, applied_top_n):
         for (src, tgt), val in link_map.items()
     ]
 
-    capped = requested_top_n != applied_top_n
-    return nodes, links, capped
+    return nodes, links
 
 
 def _lookup_ip_info(conn, nodes):
@@ -243,47 +270,13 @@ def get_flow_graph(
 
     conn = get_conn()
     try:
-        # Tuple cursor — ~288K groups at 30d fits in a few MB vs 30-50 MB with RealDictCursor
         with conn.cursor() as cur:
             with phase('query'):
                 cur.execute(sql, base_params)
-                grouped_rows = cur.fetchall()
-
-        # Remap with current top_n; retry with lower top_n if caps exceeded (no DB re-query)
-        while top_n >= MIN_TOP_N:
-            remapped = _remap_top_n(grouped_rows, top_n)
-            nodes, links, _ = _build_sankey(remapped, dims, requested_top_n, top_n)
-
-            if len(nodes) <= MAX_NODES and len(links) <= MAX_LINKS:
-                device_names, gateway_vlans, vpn_badges = _lookup_ip_info(conn, nodes)
-                labels = get_config(enricher_db, 'interface_labels', {}) or {}
-                wan = list(get_config(enricher_db, 'wan_interfaces', []) or [])
-                conn.commit()
-                return {
-                    "nodes": nodes,
-                    "links": links,
-                    "device_names": device_names,
-                    "gateway_vlans": gateway_vlans,
-                    "vpn_badges": vpn_badges,
-                    "interface_labels": labels,
-                    "wan_interfaces": wan,
-                    "meta": {
-                        "requested_top_n": requested_top_n,
-                        "applied_top_n": top_n,
-                        "capped": top_n != requested_top_n,
-                    }
-                }
-
-            top_n -= 1
-
-        # Even at MIN_TOP_N, still exceeded caps — reject
-        conn.commit()
-        raise HTTPException(
-            status_code=400,
-            detail=f"Flow graph too dense even at top_n={MIN_TOP_N} "
-                   f"({len(nodes)} nodes/{len(links)} links exceeds {MAX_NODES}/{MAX_LINKS}). "
-                   "Try narrowing filters or changing dimensions."
-        )
+            nodes, links, top_n = _bounded_sankey(cur, dims, requested_top_n)
+        device_names, gateway_vlans, vpn_badges = _lookup_ip_info(conn, nodes)
+        with phase('commit'):
+            conn.commit()
     except HTTPException:
         conn.rollback()
         raise
@@ -293,6 +286,21 @@ def get_flow_graph(
         raise HTTPException(status_code=500, detail="Internal server error") from e
     finally:
         put_conn(conn)
+
+    return {
+        "nodes": nodes,
+        "links": links,
+        "device_names": device_names,
+        "gateway_vlans": gateway_vlans,
+        "vpn_badges": vpn_badges,
+        "interface_labels": get_config(enricher_db, 'interface_labels', {}) or {},
+        "wan_interfaces": list(get_config(enricher_db, 'wan_interfaces', []) or []),
+        "meta": {
+            "requested_top_n": requested_top_n,
+            "applied_top_n": top_n,
+            "capped": top_n != requested_top_n,
+        }
+    }
 
 
 @router.get("/api/flows/zone-matrix")

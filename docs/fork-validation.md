@@ -2,6 +2,37 @@
 
 The changes were tested against the upstream v3.7.2 base using synthetic events and disposable local databases. No live collector, gateway or production database was modified for these checks.
 
+## Console performance and usability, 3.7.2-gzeon.15
+
+The baseline is `a1042e3` (.14). Both production UI builds used the same local Chrome, screen size, synthetic traffic and intercepted API. Each measurement used six fresh browser contexts per version, alternating their order. Times are medians through the second animation frame after the expected content appeared. They include local fixture handling and browser work. They exclude a real collector, network and database.
+
+| Browser workload | .14 | .15 |
+| --- | ---: | ---: |
+| Startup with 50 rows | 111 ms | 84 ms |
+| Startup with 1,000 rows | 327 ms | 83 ms |
+| Change the time range with 1,000 rows | 272 ms | 31 ms |
+| Switch from 1,000 rows to Dashboard overview | 79 ms | 32 ms |
+| Switch from Flow View back to 1,000 rows | 236 ms | 32 ms |
+| DOM elements on the 1,000-row page | 45,456 | 1,215 |
+| Startup API requests for this configuration | 12 | 7 |
+| Initial JavaScript and CSS, before compression | 1,115,180 bytes | 395,806 bytes |
+| Dashboard JavaScript chunk | 356,184 bytes | 22,197 bytes |
+
+Small interactions were already fast. The 50-row time filter measured 29 ms before and 32 ms after. Switching from Dashboard to the Flow View heading measured 29–32 ms before and 32–33 ms after. These heading timings do not measure completion of a large aggregation. MapLibre remains a large on-demand download. External map tiles were stubbed for browser checks.
+
+### Receiver measurements
+
+- In a separate local FastAPI test using disposable PostgreSQL 16, 20,000 synthetic events and 384 bytes of raw text per event, a 1,000-row first cursor page with counts disabled went from 1,650,630 to 801,629 response bytes. Warm medians over eleven alternating calls were 60.7 ms for full rows and 14.4 ms for table rows. Authentication and network transit were excluded.
+- With 100,000 preloaded groups, requesting 50 values per dimension and fitting 14, Python graph assembly fell from 954 to 68 ms. The five alternating trials checked ordered node and link equality. A sparse uncapped 1,000-group case took about 0.7 ms in both versions. SQL work is separate.
+- On 10,000 rows, IP-pair CSV generation and consumption fell from 616 to 46 ms. Log CSV peak traced Python allocations fell from 79.4 to 9.6 MB with identical bytes. The log export traded a small increase in median time, from 134 to 138 ms, for the memory reduction. The complete encoded file still occupies memory before transfer.
+
+### Verification
+
+- 392 UI tests passed. Browser checks covered desktop and phone layouts, both themes, large-page scrolling, event details, custom dates, profile editing, navigation, drill filters, settings and sign-out. Seven synthetic popup scenarios passed without installing an extension.
+- 1,716 receiver tests passed with the PostgreSQL integration, upgrade/restore, 500,000-event Dashboard and million-event map cases enabled. The embedded PostgreSQL startup and rollback test passed separately inside the AMD64 image.
+- The local AMD64 archive passed SHA-256 verification. An isolated instance with a fresh database, HTTPS and authentication enabled served the initial JS and CSS in 112,547 gzip bytes. All compressed bundles matched their originals. A synthetic UDP event appeared in a filtered table, full detail and CSV. Authenticated reads passed for overview, rankings, five-minute chart buckets, security, flow graph and IP pairs.
+- These checks establish local behavior. Wide queries still depend on filter selectivity, available storage throughput, retained history and analytics coverage. No public publication or live rollout was part of this validation.
+
 ## Independent historical-copy control: 3.7.2-gzeon.14
 
 - All 1,682 backend tests passed with disposable PostgreSQL integration and eleven upgrade/restore tests enabled; six optional platform/benchmark checks were skipped. All 349 UI tests and the production UI build passed.

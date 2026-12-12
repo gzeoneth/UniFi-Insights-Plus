@@ -1,27 +1,23 @@
 """Dashboard statistics endpoint."""
 
-import csv
-import io
 import ipaddress
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Query, HTTPException
-from fastapi.responses import StreamingResponse
 from psycopg2.extras import RealDictCursor
 
+from csv_export import csv_download
 from db import get_config, get_wan_ips_from_config
 from dashboard_queries import (overview_query, overview_result, series_query,
                                series_result, dashboard_relation)
 from dashboard_source import choose_dashboard_source
-from request_work import phase
+from request_work import phase, RequestGone
 from deps import get_conn, put_conn, enricher_db
 from ip_identity import load_identity_config, annotate_record, annotate_ip
 from query_helpers import (parse_time_range, build_log_query, validate_time_params,
-                          VALID_TIME_RANGES, device_name_client_lateral,
-                          device_name_device_lateral, device_name_coalesce,
-                          sanitize_csv_cell)
+                          device_name_client_lateral, device_name_device_lateral, device_name_coalesce)
 
 logger = logging.getLogger('api.stats')
 
@@ -31,13 +27,6 @@ router = APIRouter()
 def _stats_scope(cutoff, exclude_groups):
     from field_filters import append_exclusions
     return append_exclusions('timestamp >= %s', [cutoff], exclude_groups)
-
-
-def _stats_view_counts(cur, cutoff, exclude_groups, visible):
-    if not exclude_groups:
-        return {'total': visible, 'visible': visible, 'hidden': 0}
-    from field_filters import query_view_counts
-    return query_view_counts(cur, 'timestamp >= %s', [cutoff], exclude_groups)
 
 
 def _apply_ip_filters(where, params, src_ip, dst_ip, interface_in, interface_out) -> tuple[str, list]:
@@ -126,7 +115,6 @@ def _query_top_blocked_internal_ips(cur, cutoff, scope=None):
 
 def _query_top_threat_ips(cur, cutoff, exclude_ips, scope=None, *, source='logs'):
     """Top scored remote IPs; outbound scores belong to the destination."""
-    from request_work import phase
     where, query_params = scope or ('timestamp >= %s', [cutoff])
     query = (
         "WITH top_ips AS ("
@@ -209,7 +197,6 @@ def _query_top_active_internal_ips(cur, cutoff, scope=None):
 def _query_dashboard_tables(cur, cutoff, scope=None, *, source='logs'):
     """Keep all top-N outputs with two broad scans and a selective threat scan."""
     from dashboard_tables import dimension_tables_sql, address_tables_sql
-    from request_work import phase
 
     where, query_params = scope or ('timestamp >= %s', [cutoff])
     dimension_fields = {
@@ -256,21 +243,6 @@ def _get_bucket(time_range):
     return bucket_map.get(time_range, 'day')
 
 
-def _query_logs_over_time(cur, cutoff, bucket, scope=None):
-    """Logs over time with adaptive bucketing."""
-    where, query_params = scope or ('timestamp >= %s', [cutoff])
-    cur.execute(
-        f"SELECT date_trunc('{bucket}', timestamp) as period, COUNT(*) as count "
-        f"FROM logs WHERE {where} "
-        "GROUP BY period ORDER BY period",
-        query_params
-    )
-    return [
-        {'period': r['period'].isoformat(), 'count': r['count']}
-        for r in cur.fetchall()
-    ]
-
-
 def _query_overview(cur, cutoff, scope=None, *, source='logs'):
     sql, params = overview_query(cutoff, scope, source=source)
     with phase('query'), phase('stats_overview'):
@@ -285,28 +257,6 @@ def _query_timeseries(cur, cutoff, bucket, scope=None, *, source='logs'):
         cur.execute(sql, params)
         rows = cur.fetchall()
     return series_result(rows)
-
-
-def _query_traffic_by_action(cur, cutoff, bucket, scope=None):
-    """Traffic by action over time (firewall logs only)."""
-    where, query_params = scope or ('timestamp >= %s', [cutoff])
-    cur.execute(
-        f"SELECT date_trunc('{bucket}', timestamp) as period, "
-        "rule_action, COUNT(*) as count "
-        f"FROM logs WHERE {where} AND log_type = 'firewall' "
-        "AND rule_action IS NOT NULL "
-        "GROUP BY period, rule_action ORDER BY period",
-        query_params
-    )
-    action_map = {}
-    for r in cur.fetchall():
-        p = r['period'].isoformat()
-        if p not in action_map:
-            action_map[p] = {'period': p, 'allow': 0, 'block': 0, 'redirect': 0}
-        action = r['rule_action']
-        if action in ('allow', 'block', 'redirect'):
-            action_map[p][action] = r['count']
-    return sorted(action_map.values(), key=lambda x: x['period'])
 
 
 # Reuse the same exact tier queries for legacy clients. Parallel scans of the
@@ -385,7 +335,6 @@ def get_stats_tables(
     exclude_groups: Optional[str] = None,
 ):
     """Top-N table data: blocked/allowed countries, IPs, services, DNS, threats."""
-    from request_work import phase
     cutoff = parse_time_range(time_range)
     if not cutoff:
         cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
@@ -417,7 +366,9 @@ def get_stats_charts(
     if not cutoff:
         cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
 
-    bucket = _get_bucket(time_range)
+    # Keep legacy /api/stats on its existing hourly resolution. The dashboard
+    # needs more than one or two points to show changes within the last hour.
+    bucket = {'1h': '5m', '6h': '15m'}.get(time_range, _get_bucket(time_range))
 
     _stats_scope(cutoff, exclude_groups)
     conn = get_conn()
@@ -433,6 +384,7 @@ def get_stats_charts(
             'logs_over_time': logs_over_time,
             'logs_per_hour': logs_over_time,  # backward-compat alias
             'traffic_by_action': traffic_by_action,
+            'bucket': bucket,
         }
     except Exception as e:
         conn.rollback()
@@ -584,33 +536,22 @@ def get_ip_pairs_csv(
 
     timestamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
 
-    def generate():
-        conn = get_conn()
-        try:
-            with conn.cursor() as cur:
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            with phase('query'):
                 cur.execute(sql, params)
-                cols = [desc[0] for desc in cur.description]
-                buf = io.StringIO()
-                writer = csv.writer(buf)
-                # Header row
-                writer.writerow(cols)
-                yield buf.getvalue()
-                # Data rows
-                for row in cur:
-                    buf.seek(0)
-                    buf.truncate()
-                    writer.writerow([sanitize_csv_cell(str(v)) if v is not None else '' for v in row])
-                    yield buf.getvalue()
+            columns = [desc[0] for desc in cur.description]
+            response = csv_download(f'ip_pairs_{timestamp}.csv', columns, cur)
+        with phase('commit'):
             conn.commit()
-        except Exception:
-            conn.rollback()
-            logger.exception("Error streaming CSV export")
-            raise
-        finally:
-            put_conn(conn)
-
-    return StreamingResponse(
-        generate(),
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=ip_pairs_{timestamp}.csv"},
-    )
+        return response
+    except RequestGone as e:
+        conn.rollback()
+        raise HTTPException(status_code=499, detail="Client disconnected") from e
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Error exporting IP pairs")
+        raise HTTPException(status_code=500, detail="Internal server error") from e
+    finally:
+        put_conn(conn)

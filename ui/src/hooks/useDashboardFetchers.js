@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { fetchStatsOverview, fetchStatsCharts, fetchStatsTables } from '../api'
+import { fetchStatsOverview, fetchStatsCharts, fetchStatsTables, fetchSecuritySummary } from '../api'
 import { createRequestQueue } from '../lib/requestQueue'
 
 // Include background refreshes in the same FIFO without changing tier loading
@@ -12,6 +12,8 @@ export default function useDashboardFetchers() {
     return {
       overview: wrap(fetchStatsOverview),
       charts: wrap(fetchStatsCharts),
+      // Security always covers the whole range, even with a traffic profile.
+      security: wrap((timeRange, _, options) => fetchSecuritySummary({ time_range: timeRange }, options)),
       tables: wrap(fetchStatsTables),
     }
   }, [])

@@ -1,13 +1,16 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
-import { DayPicker } from 'react-day-picker'
+import { lazy, Suspense, useState, useEffect, useRef, useCallback } from 'react'
+import { CalendarDays, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
 import 'react-day-picker/style.css'
+
+const DayPicker = lazy(() => import('react-day-picker').then(({ DayPicker }) => ({ default: DayPicker })))
+const localTime = d => [d.getHours(), d.getMinutes()].map(n => String(n).padStart(2, '0')).join(':')
 
 export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, onClear, maxFilterDays }) {
   const [open, setOpen] = useState(false)
   const [range, setRange] = useState({ from: undefined, to: undefined })
   const [startTime, setStartTime] = useState('00:00')
   const [endTime, setEndTime] = useState('23:59')
-  const ref = useRef(null)
   const dialogRef = useRef(null)
   const returnFocusRef = useRef(null)
 
@@ -20,53 +23,27 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
     }
   }, [])
 
-  // Close on outside click
-  useEffect(() => {
-    if (!open) return
-    const handleClickOutside = (e) => {
-      if (ref.current && !ref.current.contains(e.target)) closePopup()
-    }
-    const handleEscape = (e) => {
-      if (e.key === 'Escape') closePopup()
-    }
-    document.addEventListener('mousedown', handleClickOutside)
-    document.addEventListener('keydown', handleEscape)
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside)
-      document.removeEventListener('keydown', handleEscape)
-    }
-  }, [open, closePopup])
-
-  // Scroll lock on mobile when open
-  useEffect(() => {
-    if (!open) return
-    const mq = window.matchMedia('(max-width: 639px)')
-    const update = () => { document.body.style.overflow = mq.matches ? 'hidden' : '' }
-    update()
-    mq.addEventListener('change', update)
-    return () => { mq.removeEventListener('change', update); document.body.style.overflow = '' }
-  }, [open])
-
-  // Focus trap for mobile modal
+  // Keep keyboard focus within the calendar dialog.
   useEffect(() => {
     if (!open || !dialogRef.current) return
     dialogRef.current.focus()
     const dialog = dialogRef.current
     const handleKeyDown = (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); closePopup(); return }
       if (e.key !== 'Tab') return
-      const focusable = dialog.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')
+      const focusable = dialog.querySelectorAll('button:not(:disabled):not([tabindex="-1"]), input:not(:disabled), select:not(:disabled), a[href]')
       if (!focusable.length) return
       const first = focusable[0]
       const last = focusable[focusable.length - 1]
       if (e.shiftKey) {
-        if (document.activeElement === first) { e.preventDefault(); last.focus() }
+        if (document.activeElement === dialog || document.activeElement === first) { e.preventDefault(); last.focus() }
       } else {
         if (document.activeElement === last) { e.preventDefault(); first.focus() }
       }
     }
     dialog.addEventListener('keydown', handleKeyDown)
     return () => dialog.removeEventListener('keydown', handleKeyDown)
-  }, [open])
+  }, [open, closePopup])
 
   // Snapshot props into local state only when popover opens.
   // Intentionally depends on [open] alone — including isActive/timeFrom/timeTo
@@ -78,13 +55,15 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
       const to = timeTo ? new Date(timeTo) : new Date()
       if (!isNaN(from.getTime()) && !isNaN(to.getTime())) {
         setRange({ from, to })
+        setStartTime(localTime(from))
+        setEndTime(timeTo ? localTime(to) : '23:59')
+        return
       } else {
         setRange({ from: undefined, to: undefined })
       }
     } else {
       setRange({ from: undefined, to: undefined })
     }
-    // Always reset times to full-day defaults
     setStartTime('00:00')
     setEndTime('23:59')
   }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -102,15 +81,16 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
   }
 
   const handleApply = () => {
-    if (!range.from) return
+    if (!range.from || !startTime || !endTime) return
     const effectiveTo = range.to || range.from
-    let from = combineDateAndTime(range.from, startTime)
+    const from = combineDateAndTime(range.from, startTime)
     const to = combineDateAndTime(effectiveTo, endTime)
-    // Clamp from to earliestDate if maxFilterDays is set
-    if (earliestDate && from < earliestDate) from = earliestDate
-    // Swap if inverted (e.g. same day with start time after end time)
-    const [final_from, final_to] = from > to ? [to, from] : [from, to]
-    onApply({ time_from: final_from.toISOString(), time_to: final_to.toISOString() })
+    const [first, last] = from > to ? [to, from] : [from, to]
+    // The server uses an inclusive upper bound. Include the entire selected
+    // minute down to PostgreSQL's microsecond precision, even on a single day.
+    last.setSeconds(59, 999)
+    const start = earliestDate && first < earliestDate ? earliestDate : first
+    onApply({ time_from: start.toISOString(), time_to: last < start ? start.toISOString() : last.toISOString().replace('.999Z', '.999999Z') })
     closePopup()
   }
 
@@ -133,10 +113,10 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
   const label = formatLabel()
 
   return (
-    <div className="relative flex items-center" ref={ref}>
+    <div className="relative flex items-center">
       <button
         onClick={() => { if (!open) returnFocusRef.current = document.activeElement; setOpen(!open) }}
-        aria-label="Custom date range"
+        aria-haspopup="dialog" aria-expanded={open} aria-label="Custom date range"
         title="Custom date range"
         className={`p-1.5 rounded text-xs font-medium transition-all ${
           isActive
@@ -144,26 +124,27 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
             : 'text-gray-400 hover:text-gray-300 border border-transparent'
         }`}
       >
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
-          <path d="M5.25 12a.75.75 0 0 1 .75-.75h.01a.75.75 0 0 1 .75.75v.01a.75.75 0 0 1-.75.75H6a.75.75 0 0 1-.75-.75V12ZM6 13.25a.75.75 0 0 0-.75.75v.01c0 .414.336.75.75.75h.01a.75.75 0 0 0 .75-.75V14a.75.75 0 0 0-.75-.75H6ZM7.25 12a.75.75 0 0 1 .75-.75h.01a.75.75 0 0 1 .75.75v.01a.75.75 0 0 1-.75.75H8a.75.75 0 0 1-.75-.75V12ZM8 13.25a.75.75 0 0 0-.75.75v.01c0 .414.336.75.75.75h.01a.75.75 0 0 0 .75-.75V14a.75.75 0 0 0-.75-.75H8ZM9.25 10a.75.75 0 0 1 .75-.75h.01a.75.75 0 0 1 .75.75v.01a.75.75 0 0 1-.75.75H10a.75.75 0 0 1-.75-.75V10ZM10 11.25a.75.75 0 0 0-.75.75v.01c0 .414.336.75.75.75h.01a.75.75 0 0 0 .75-.75V12a.75.75 0 0 0-.75-.75H10ZM9.25 14a.75.75 0 0 1 .75-.75h.01a.75.75 0 0 1 .75.75v.01a.75.75 0 0 1-.75.75H10a.75.75 0 0 1-.75-.75V14ZM12 9.25a.75.75 0 0 0-.75.75v.01c0 .414.336.75.75.75h.01a.75.75 0 0 0 .75-.75V10a.75.75 0 0 0-.75-.75H12ZM11.25 12a.75.75 0 0 1 .75-.75h.01a.75.75 0 0 1 .75.75v.01a.75.75 0 0 1-.75.75H12a.75.75 0 0 1-.75-.75V12ZM12 13.25a.75.75 0 0 0-.75.75v.01c0 .414.336.75.75.75h.01a.75.75 0 0 0 .75-.75V14a.75.75 0 0 0-.75-.75H12ZM13.25 10a.75.75 0 0 1 .75-.75h.01a.75.75 0 0 1 .75.75v.01a.75.75 0 0 1-.75.75H14a.75.75 0 0 1-.75-.75V10ZM14 11.25a.75.75 0 0 0-.75.75v.01c0 .414.336.75.75.75h.01a.75.75 0 0 0 .75-.75V12a.75.75 0 0 0-.75-.75H14Z" />
-          <path fillRule="evenodd" d="M5.75 2a.75.75 0 0 1 .75.75V4h7V2.75a.75.75 0 0 1 1.5 0V4h.25A2.75 2.75 0 0 1 18 6.75v8.5A2.75 2.75 0 0 1 15.25 18H4.75A2.75 2.75 0 0 1 2 15.25v-8.5A2.75 2.75 0 0 1 4.75 4H5V2.75A.75.75 0 0 1 5.75 2ZM4.5 7.5a.75.75 0 0 0-.75.75v7c0 .414.336.75.75.75h11a.75.75 0 0 0 .75-.75v-7a.75.75 0 0 0-.75-.75h-11Z" clipRule="evenodd" />
-        </svg>
+        <CalendarDays size={16} aria-hidden="true" />
       </button>
       {isActive && label && (
         <span className="ml-1 text-xs date-range-label">{label}</span>
       )}
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center sm:absolute sm:inset-auto sm:top-full sm:left-0 sm:mt-1 sm:z-30 sm:flex-none sm:bg-transparent">
-          {/* Mobile backdrop */}
-          <div className="absolute inset-0 bg-black/40 sm:hidden" role="presentation" aria-hidden="true" onClick={closePopup} />
+      {open && createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
+          onClick={event => { if (event.target === event.currentTarget) closePopup() }}>
           <div
             ref={dialogRef}
             tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="Select custom date range"
-            className="relative z-10 bg-gray-950 border border-gray-700 rounded-lg shadow-lg p-3 max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-2rem)] overflow-y-auto pb-[max(0.75rem,env(safe-area-inset-bottom))] focus:outline-none"
+            className="date-dialog relative z-10 bg-gray-950 border border-gray-700 rounded-lg shadow-lg p-3 max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-2rem)] overflow-y-auto pb-[max(0.75rem,env(safe-area-inset-bottom))] focus:outline-none"
           >
+            <div className="flex items-center justify-between mb-2">
+              <h2 className="font-semibold text-sm">Custom date range</h2>
+              <button className="icon-button" aria-label="Close calendar" onClick={closePopup}><X size={16} /></button>
+            </div>
+            <Suspense fallback={<div role="status" className="p-8 text-sm">Loading calendar…</div>}>
             <DayPicker
               mode="range"
               selected={range}
@@ -173,7 +154,8 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
               startMonth={earliestDate}
               classNames={{ root: 'rdp-dark' }}
             />
-            <div className="flex items-center gap-2 mt-2 pt-2 border-t border-gray-800">
+            </Suspense>
+            <div className="flex flex-wrap items-center gap-2 mt-2 pt-2 border-t border-gray-800">
               <label htmlFor="drp-start-time" className="text-xs text-gray-500">From</label>
               <input
                 id="drp-start-time"
@@ -195,7 +177,7 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
               <button
                 type="button"
                 onClick={handleApply}
-                disabled={!range.from}
+                disabled={!range.from || !startTime || !endTime}
                 className="flex-1 px-3 py-1.5 rounded text-xs font-medium bg-teal-600 text-white hover:bg-teal-500 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 Apply
@@ -209,7 +191,7 @@ export default function DateRangePicker({ isActive, timeFrom, timeTo, onApply, o
               </button>
             </div>
           </div>
-        </div>
+        </div>, document.body
       )}
     </div>
   )

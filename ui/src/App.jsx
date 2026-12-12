@@ -1,63 +1,31 @@
-import ExclusionProfiles, { ExclusionProfileProvider } from './components/ExclusionProfiles'
+import { isPageVisible, setEmbedVisible } from './lib/pageVisibility'
+import { ExclusionProfileProvider, ProfileGate, ProfileNotice } from './components/ExclusionProfiles'
 import React, { Suspense, useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react'
 import LogStream from './components/LogStream'
-import SetupWizard from './components/SetupWizard'
-import SettingsOverlay from './components/SettingsOverlay'
+import ConsoleHeader, { Brand, TABS } from './components/ConsoleHeader'
+import ViewBoundary from './components/ViewBoundary'
 import { DashboardSkeleton, ThreatMapSkeleton } from './components/PanelSkeletons'
 import FlowViewSkeleton from './components/FlowViewSkeleton'
+import Login from './components/Login'
+import { fetchHealth, fetchConfig, fetchLatestRelease, dismissUpgradeModal, dismissVpnToast, fetchInterfaces, updateUiSettings, fetchUniFiSettings, fetchAuthStatus, fetchAuthMe, authLogout, setAuthExpiredHandler } from './api'
+import { loadInterfaceLabels } from './utils'
+import { isVpnInterface } from './vpnUtils'
+import useSerializedPoll from './hooks/useSerializedPoll'
+import { readPreference, writePreference, writeTextPreference } from './lib/preferences'
 
+const SetupWizard = React.lazy(() => import('./components/SetupWizard'))
+const SettingsOverlay = React.lazy(() => import('./components/SettingsOverlay'))
 const Dashboard = React.lazy(() => import('./components/Dashboard'))
 const Operations = React.lazy(() => import('./components/Operations'))
 const ThreatMap = React.lazy(() => import('./components/ThreatMap'))
 const FlowView = React.lazy(() => import('./components/FlowView'))
-import Login from './components/Login'
-import { fetchHealth, fetchConfig, fetchLatestRelease, dismissUpgradeModal, dismissVpnToast, fetchInterfaces, fetchUiSettings, updateUiSettings, fetchUniFiSettings, fetchAuthStatus, fetchAuthMe, authLogout, setAuthExpiredHandler } from './api'
-import { loadInterfaceLabels } from './utils'
-import { isVpnInterface } from './vpnUtils'
-import useSerializedPoll from './hooks/useSerializedPoll'
-import { collectionStatus } from './lib/collectionStatus'
-import { readPreference, writePreference, writeTextPreference } from './lib/preferences'
 
 const fetchStatusHealth = (_params, options) => fetchHealth(options)
 
 function LoadingSplash() {
-  return (
-    <div className="flex items-center justify-center h-dvh bg-gray-950">
-      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 116" fill="none" className="w-20 h-24">
-        <style>{`
-          @keyframes trace {
-            0% { stroke-dashoffset: 200; }
-            100% { stroke-dashoffset: 0; }
-          }
-          .trace-path {
-            stroke-dasharray: 40 160;
-            animation: trace 1.8s linear infinite;
-          }
-          .trace-delay-1 { animation-delay: -0.4s; }
-          .trace-delay-2 { animation-delay: -0.8s; }
-          .trace-delay-3 { animation-delay: -1.2s; }
-          @keyframes arc-pulse {
-            0%, 100% { opacity: 0.12; }
-            50% { opacity: 0.7; }
-          }
-          .arc-pulse {
-            animation: arc-pulse 2s ease-in-out infinite;
-          }
-        `}</style>
-        {/* Static dim icon */}
-        <path d="M 29 68 C 22 62, 16 53, 16 41 A 34 34 0 1 1 84 41 C 84 53, 78 62, 71 68" stroke="#14B8A6" strokeWidth="5.2" strokeLinecap="round" fill="none" opacity="0.15"/>
-        <path d="M 28 34 A 18 18 0 0 1 44 22" stroke="#14B8A6" strokeWidth="4.8" strokeLinecap="round" fill="none" className="arc-pulse"/>
-        <line x1="28" y1="75" x2="72" y2="75" stroke="#14B8A6" strokeWidth="5.2" strokeLinecap="round" opacity="0.15"/>
-        <line x1="36" y1="84" x2="64" y2="84" stroke="#14B8A6" strokeWidth="5.2" strokeLinecap="round" opacity="0.15"/>
-        <text x="50" y="110" textAnchor="middle" fontFamily="-apple-system,BlinkMacSystemFont,'SF Pro Display',sans-serif" fontWeight="800" fontSize="19" letterSpacing="0.16em" fill="#0D9488">PLUS</text>
-        {/* Animated chasing traces */}
-        <path d="M 29 68 C 22 62, 16 53, 16 41 A 34 34 0 1 1 84 41 C 84 53, 78 62, 71 68" stroke="#14B8A6" strokeWidth="5.2" strokeLinecap="round" fill="none" className="trace-path"/>
-        <path d="M 28 34 A 18 18 0 0 1 44 22" stroke="#14B8A6" strokeWidth="4.8" strokeLinecap="round" fill="none" className="trace-path trace-delay-1"/>
-        <line x1="28" y1="75" x2="72" y2="75" stroke="#14B8A6" strokeWidth="5.2" strokeLinecap="round" className="trace-path trace-delay-2"/>
-        <line x1="36" y1="84" x2="64" y2="84" stroke="#14B8A6" strokeWidth="5.2" strokeLinecap="round" className="trace-path trace-delay-3"/>
-      </svg>
-    </div>
-  )
+  return <div role="status" className="flex items-center justify-center h-dvh">
+    <Brand /><span className="sr-only">Loading Insights Plus…</span>
+  </div>
 }
 
 /** Validate an IP-like string (IPv4 dotted-decimal or IPv6 hex+colon). */
@@ -71,54 +39,21 @@ function isValidIpFormat(ip) {
 }
 const VALID_RANGES = new Set(['1h','6h','24h','7d','30d','60d','90d','180d','365d'])
 
-const TABS = [
-  { id: 'logs', label: 'Log Stream', shortLabel: 'Stream' },
-  { id: 'flow-view', label: 'Flow View', shortLabel: 'Flow' },
-  { id: 'threat-map', label: 'Threat Map', shortLabel: 'Map' },
-  { id: 'dashboard', label: 'Dashboard', shortLabel: 'Dashboard' },
-  { id: 'operations', label: 'Operations', shortLabel: 'Operations' },
-]
-
-function formatShortDate(isoStr) {
-  if (!isoStr) return '\u2014'
-  try {
-    const d = new Date(isoStr)
-    return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) +
-      ' ' + d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
-  } catch { return '\u2014' }
-}
-
-function formatAbuseIPDB(abuseipdb) {
-  if (!abuseipdb) return '\u2014'
-
-  // Check if paused (429 rate limited)
-  if (abuseipdb.paused_until) {
-    const pausedDate = new Date(abuseipdb.paused_until * 1000)
-    if (pausedDate > new Date()) {
-      const resumeStr = pausedDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
-      return `\u23F8 Paused \u00B7 Resumes ${resumeStr}`
-    }
-  }
-
-  const limit = abuseipdb.limit
-  const remaining = abuseipdb.remaining
-  if (limit == null || remaining == null) return '\u2014'
-  const used = limit - remaining
-  // reset_at from AbuseIPDB is a Unix timestamp (seconds), not ISO string
-  let reset = '\u2014'
-  if (abuseipdb.reset_at) {
-    const ts = Number(abuseipdb.reset_at)
-    const d = !isNaN(ts) && ts > 1e9 ? new Date(ts * 1000) : new Date(abuseipdb.reset_at)
-    reset = isNaN(d.getTime()) ? '\u2014' : d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) +
-      ' ' + d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
-  }
-  return `${used.toLocaleString()}/${limit.toLocaleString()} \u00B7 Reset ${reset}`
+function parseDrill(hash) {
+  const params = new URLSearchParams(hash.split('?')[1] || '')
+  const ip = params.get('ip')
+  if (!isValidIpFormat(ip)) return null
+  const drill = { [params.get('dir') === 'dst' ? 'dst_ip' : 'src_ip']: ip }
+  const range = params.get('range')
+  if (VALID_RANGES.has(range)) drill.time_range = range
+  return drill
 }
 
 const isEmbedded = window.parent !== window
 
 export default function App() {
   const [activeTab, setActiveTab] = useState(() => {
+    if (parseDrill(window.location.hash)) return 'logs'
     const hash = window.location.hash.replace('#', '').split('?')[0]
     const valid = TABS.map(t => t.id)
     return valid.includes(hash) ? hash : readPreference('unifi-log-insight:active-tab', 'logs', value => valid.includes(value))
@@ -126,7 +61,12 @@ export default function App() {
   useEffect(() => { writePreference('unifi-log-insight:active-tab', activeTab) }, [activeTab])
   const healthPoll = useSerializedPoll({ params: {}, fetcher: fetchStatusHealth, intervalMs: 15000 })
   const health = healthPoll.data
-  const collection = collectionStatus(health?.ingestion)
+  const [healthRequest, setHealthRequest] = useState(0)
+  const navigate = useCallback((tab, openHealth = false) => {
+    if (openHealth) setHealthRequest(count => count + 1)
+    setDrillSource(null)
+    setActiveTab(tab)
+  }, [])
   const [latestRelease, setLatestRelease] = useState(null)
   const [showWizard, setShowWizard] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
@@ -134,6 +74,7 @@ export default function App() {
   const [settingsReconfig, setSettingsReconfig] = useState(false)
   const [config, setConfig] = useState(null)
   const [configLoaded, setConfigLoaded] = useState(false)
+  const [startupError, setStartupError] = useState('')
   const [showMigrationBanner, setShowMigrationBanner] = useState(false)
   const [showUpgradeModal, setShowUpgradeModal] = useState(false)
   const [dismissChecked, setDismissChecked] = useState(false)
@@ -158,12 +99,11 @@ export default function App() {
     return readPreference('ui_theme', 'dark', value => ['light', 'dark'].includes(value))
   })
   const initialThemeRef = useRef(theme)
-  const [showStatusTooltip, setShowStatusTooltip] = useState(false)
-  const statusRef = useRef(null)
   const [logsPaused, setLogsPaused] = useState(false)
   const onLogsPauseChange = useCallback((paused) => setLogsPaused(paused), [])
   const [uiSettings, setUiSettings] = useState(null)
   const [authState, setAuthState] = useState('loading') // 'loading', 'login', 'authenticated', 'none'
+  const [signOutState, setSignOutState] = useState(null)
   const [authStatus, setAuthStatus] = useState(null) // response from /api/auth/status
 
   // Persist URL-derived theme to localStorage so Settings reads the correct value
@@ -173,18 +113,6 @@ export default function App() {
       writeTextPreference('ui_theme', urlTheme)
     }
   }, [])
-
-  // Fetch UI settings after auth resolves (avoids 401 when auth is enabled)
-  useEffect(() => {
-    if (authState === 'loading' || authState === 'login') return
-    fetchUiSettings().then(data => {
-      setUiSettings(data)
-      if (!readPreference('ui_theme', null, value => ['light', 'dark'].includes(value)) && ['light', 'dark'].includes(data.ui_theme) && data.ui_theme !== initialThemeRef.current) {
-        setTheme(data.ui_theme)
-        writeTextPreference('ui_theme', data.ui_theme)
-      }
-    }).catch(() => {})
-  }, [authState]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useLayoutEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -210,18 +138,14 @@ export default function App() {
       if (e.source !== window.parent) return
       if (allowedOrigins.size > 0 && !allowedOrigins.has(e.origin)) return
       if (!e.data || !e.data.type) return
+      if (e.data.type === 'uli-visibility') setEmbedVisible(e.data.visible)
       if (e.data.type === 'uli-theme' && (e.data.theme === 'dark' || e.data.theme === 'light')) {
         setTheme(e.data.theme)
       }
-      if (e.data.type === 'uli-navigate' && e.data.hash) {
-        const params = new URLSearchParams(e.data.hash.split('?')[1] || '')
-        const ip = params.get('ip')
-        if (ip && isValidIpFormat(ip)) {
-          const dir = params.get('dir')
-          const ipKey = dir === 'dst' ? 'dst_ip' : 'src_ip'
-          const drill = { [ipKey]: ip }
-          const range = params.get('range')
-          if (VALID_RANGES.has(range)) drill.time_range = range
+      if (e.data.type === 'uli-navigate' && typeof e.data.hash === 'string') {
+        const drill = parseDrill(e.data.hash)
+        if (drill) {
+          setDrillSource(null)
           setLogsDrill(drill)
           setActiveTab('logs')
         }
@@ -241,11 +165,13 @@ export default function App() {
   const reloadConfig = (prefetched) => {
     if (prefetched) {
       setConfig(prefetched)
+      setUiSettings(prefetched)
       loadInterfaceLabels(prefetched)
       return Promise.resolve(prefetched)
     }
     return fetchConfig().then(cfg => {
       setConfig(cfg)
+      setUiSettings(cfg)
       loadInterfaceLabels(cfg)
       return cfg
     })
@@ -262,7 +188,11 @@ export default function App() {
     // Otherwise, early 401s from parallel API calls (fetchConfig, fetchHealth, etc.)
     // would prematurely flip to the login screen before authStatus is set.
     setAuthExpiredHandler(() => {
-      if (mounted && bootstrapDoneRef.current) setAuthState('login')
+      if (mounted && bootstrapDoneRef.current) {
+        setStartupError('')
+        setConfigLoaded(false)
+        setAuthState('login')
+      }
     })
 
     fetchAuthStatus()
@@ -301,7 +231,7 @@ export default function App() {
         }
       })
       .catch(() => {
-        if (mounted) setAuthState('none') // Can't reach server, proceed without auth
+        if (mounted) setStartupError('The server did not respond to the sign-in check.')
       })
 
     return () => {
@@ -318,6 +248,13 @@ export default function App() {
       .then(cfg => {
         if (!mounted) return
         setConfig(cfg)
+        // Config already includes the display and processing settings.
+        setUiSettings(cfg)
+        if (!readPreference('ui_theme', null, value => ['light', 'dark'].includes(value)) &&
+            ['light', 'dark'].includes(cfg.ui_theme) && cfg.ui_theme !== initialThemeRef.current) {
+          setTheme(cfg.ui_theme)
+          writeTextPreference('ui_theme', cfg.ui_theme)
+        }
         loadInterfaceLabels(cfg)
         if (cfg.setup_complete === false) {
           setShowWizard(true)
@@ -339,8 +276,7 @@ export default function App() {
         setConfigLoaded(true)
       })
       .catch(err => {
-        console.error('Config load failed:', err)
-        if (mounted) setConfigLoaded(true)
+        if (mounted && (!bootstrapDoneRef.current || err.message !== 'Session expired')) setStartupError('Network configuration could not be loaded.')
       })
     return () => { mounted = false }
   }, [authState]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -349,6 +285,7 @@ export default function App() {
   useEffect(() => {
     if (!showProxyToast) return
     const interval = setInterval(() => {
+      if (!isPageVisible()) return
       fetchAuthStatus().then(status => {
         if (status.is_https || status.proxy_trusted) {
           setShowProxyToast(false)
@@ -359,27 +296,18 @@ export default function App() {
     return () => clearInterval(interval)
   }, [showProxyToast])
 
-  // Close status tooltip on click outside
-  useEffect(() => {
-    if (!showStatusTooltip) return
-    const handler = (e) => {
-      if (statusRef.current && !statusRef.current.contains(e.target)) {
-        setShowStatusTooltip(false)
-      }
-    }
-    document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
-  }, [showStatusTooltip])
-
   // Detect unlabeled VPN interfaces and show toast (polls every 5 min)
   useEffect(() => {
     if (authState === 'loading' || authState === 'login') return
     if (!config || !configLoaded) return
 
+    let disposed = false
     const checkVpn = () => {
+      if (!isPageVisible()) return
       const vpnNets = config.vpn_networks || {}
       const wanSet = new Set(config.wan_interfaces || [])
       fetchInterfaces().then(data => {
+        if (disposed) return
         const ifaces = data.interfaces || []
         setAllInterfaces(ifaces)
         const unlabeled = ifaces.filter(i => {
@@ -400,7 +328,7 @@ export default function App() {
 
     checkVpn()
     const interval = setInterval(checkVpn, 300000)
-    return () => clearInterval(interval)
+    return () => { disposed = true; clearInterval(interval) }
   }, [authState, config, configLoaded]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Check UniFi controller connection status and show toast if disconnected
@@ -442,7 +370,7 @@ export default function App() {
         setLatestRelease(release)
         sessionStorage.setItem('latest_release', JSON.stringify({ data: release, ts: Date.now() }))
       }
-    })
+    }).catch(() => { /* An offline console can still display the installed version. */ })
   }, [health?.version])
 
   // Listen for "View on map" events from LogDetail
@@ -459,30 +387,32 @@ export default function App() {
   useEffect(() => {
     const handler = (e) => {
       setDrillSource(activeTabRef.current)
-      setLogsDrill(e.detail)
+      // Ranked addresses include all event types with this action.
+      // The Flow graph and its IP pairs are specifically firewall events.
+      setLogsDrill(activeTabRef.current === 'dashboard' ? { ...e.detail, log_type: null } : e.detail)
       setActiveTab('logs')
     }
     window.addEventListener('drillToLogs', handler)
     return () => window.removeEventListener('drillToLogs', handler)
   }, [])
 
-  // Parse URL hash params (e.g. #logs?ip=1.2.3.4) for deep-linking from browser extension
+  // Keep links, back/forward and extension deep links consistent. The
+  // initial visit still restores the last tab when there is no explicit hash.
   useEffect(() => {
-    const hash = window.location.hash
-    if (!hash.includes('?')) return
-    const params = new URLSearchParams(hash.split('?')[1])
-    const ip = params.get('ip')
-    if (ip && isValidIpFormat(ip)) {
-      const dir = params.get('dir')
-      const ipKey = dir === 'dst' ? 'dst_ip' : 'src_ip'
-      const drill = { [ipKey]: ip }
-      const range = params.get('range')
-      if (VALID_RANGES.has(range)) drill.time_range = range
-      setLogsDrill(drill)
-      setActiveTab('logs')
-      history.replaceState(null, '', window.location.pathname + window.location.search + '#logs')
+    const followHash = () => {
+      const hash = window.location.hash
+      const drill = parseDrill(hash)
+      const tab = hash.slice(1).split('?')[0]
+      if (drill) {
+        setLogsDrill(drill)
+        navigate('logs')
+        history.replaceState(null, '', '#logs')
+      } else if (TABS.some(t => t.id === tab)) navigate(tab)
     }
-  }, [])
+    if (window.location.hash.includes('?')) followHash()
+    window.addEventListener('hashchange', followHash)
+    return () => window.removeEventListener('hashchange', followHash)
+  }, [navigate])
 
   // Listen for "Return from drill" — navigate back to source tab
   useEffect(() => {
@@ -496,6 +426,16 @@ export default function App() {
     return () => window.removeEventListener('returnFromDrill', handler)
   }, [])
 
+  const initialRoute = useRef(true)
+  useEffect(() => {
+    document.title = `${TABS.find(tab => tab.id === activeTab).label} · Insights Plus`
+    if (!isEmbedded && window.location.hash !== '#' + activeTab) {
+      const method = initialRoute.current ? 'replaceState' : 'pushState'
+      history[method](null, '', '#' + activeTab)
+    }
+    initialRoute.current = false
+  }, [activeTab])
+
   const maxFilterDays = useMemo(() => {
     if (!health) return null
     const retention = health.retention_days || 60
@@ -508,6 +448,35 @@ export default function App() {
     return 0 // no logs yet — sub-day ranges only
   }, [health])
 
+  const signOut = async () => {
+    setSignOutState('pending')
+    setConfigLoaded(false)
+    try {
+      await authLogout()
+      setAuthState('login')
+      setSignOutState(null)
+    } catch {
+      setSignOutState('failed')
+    }
+  }
+  if (signOutState) return <main className="min-h-dvh flex items-center justify-center p-4">
+    <div className="login-panel space-y-5">
+      <Brand />
+      {signOutState === 'pending' ? <p role="status">Signing out…</p> : <>
+        <p role="alert">Couldn’t confirm sign-out. Your session may still be active.</p>
+        <button className="console-button primary" onClick={signOut}>Retry sign-out</button>
+      </>}
+    </div>
+  </main>
+
+  if (startupError) return <main className="min-h-dvh flex items-center justify-center p-4">
+    <div role="alert" className="login-panel space-y-5">
+      <Brand />
+      <p>{startupError}</p>
+      <button className="console-button primary" onClick={() => window.location.reload()}>Retry connection</button>
+    </div>
+  </main>
+
   // Auth gates
   if (authState === 'loading') {
     return <LoadingSplash />
@@ -519,7 +488,6 @@ export default function App() {
         isHttps={authStatus?.is_https}
         proxyTrusted={authStatus?.proxy_trusted}
         isEmbedded={isEmbedded}
-        theme={theme}
         version={health?.version}
         onSuccess={() => setAuthState('authenticated')}
       />
@@ -532,15 +500,15 @@ export default function App() {
 
   // Show setup wizard if not configured
   if (showWizard) {
-    return <SetupWizard onComplete={() => {
+    return <ViewBoundary><SetupWizard onComplete={() => {
       reloadConfig().catch(() => {})
       setShowWizard(false)
-    }} />
+    }} /></ViewBoundary>
   }
 
   // Show settings overlay (also hosts reconfigure wizard)
   if (showSettings) {
-    return <ExclusionProfileProvider><SettingsOverlay
+    return <ViewBoundary><SettingsOverlay
       onClose={() => {
         reloadConfig().catch(() => {})
         setTheme(readPreference('ui_theme', 'dark', value => ['light', 'dark'].includes(value)))
@@ -558,12 +526,12 @@ export default function App() {
       storage={health?.storage}
       onAuthEnabled={() => { bootstrapDoneRef.current = true; setAuthState('authenticated') }}
       onUiSettingsChanged={setUiSettings}
-    /></ExclusionProfileProvider>
+    /></ViewBoundary>
   }
 
   return (
     <ExclusionProfileProvider>
-    <div className={`h-dvh flex flex-col bg-gray-950${logsPaused && activeTab === 'logs' ? ' paused-glow' : ''}`}>
+    <div className={`h-dvh flex flex-col console-root${logsPaused && activeTab === 'logs' ? ' logs-paused' : ''}`}>
       {/* Log-detection deprecation modal — Phase 1 transition, removal target: phase 2 */}
       {showUpgradeModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
@@ -737,163 +705,17 @@ export default function App() {
         </div>
       )}
 
-      {/* Header */}
-      <header className="flex items-center justify-between px-4 py-2 border-b border-gray-800 bg-gray-950 shrink-0">
-        <div className="flex items-center gap-2 sm:gap-4 min-w-0 overflow-x-auto flex-nowrap [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
-          {/* Logo — hidden when embedded in UniFi controller iframe (tab already shows it) */}
-          {!isEmbedded && (
-            <div className="flex items-center gap-2 shrink-0">
-              <svg viewBox="0 0 100 116" className="w-6 h-7 shrink-0" fill="none" role="img" aria-labelledby="app-logo-title">
-                <title id="app-logo-title">Insights Plus</title>
-                <path d="M 29 68 C 22 62, 16 53, 16 41 A 34 34 0 1 1 84 41 C 84 53, 78 62, 71 68 Z" fill="#14b8a6" fillOpacity="0.12"/>
-                <path d="M 29 68 C 22 62, 16 53, 16 41 A 34 34 0 1 1 84 41 C 84 53, 78 62, 71 68" stroke="#14b8a6" strokeWidth="5.2" strokeLinecap="round" fill="none"/>
-                <path d="M 28 34 A 18 18 0 0 1 44 22" stroke="#14b8a6" strokeWidth="4.8" strokeLinecap="round" fill="none" opacity="0.7"/>
-                <line x1="28" y1="75" x2="72" y2="75" stroke="#14b8a6" strokeWidth="5.2" strokeLinecap="round"/>
-                <line x1="36" y1="84" x2="64" y2="84" stroke="#14b8a6" strokeWidth="5.2" strokeLinecap="round"/>
-                <text x="50" y="110" textAnchor="middle" fontFamily="-apple-system,BlinkMacSystemFont,'SF Pro Display',sans-serif" fontWeight="800" fontSize="19" letterSpacing="0.16em" fill="#0d9488">PLUS</text>
-              </svg>
-              <span className="hidden sm:inline text-sm font-semibold text-gray-200">Insights Plus</span>
-            </div>
-          )}
-
-          {/* Tabs */}
-          <nav className="flex items-center gap-0.5 ml-0 sm:ml-4">
-            {TABS.map(tab => (
-              <button
-                type="button"
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={`px-2 sm:px-3 py-2 sm:py-1.5 rounded text-xs sm:text-sm font-medium transition-all min-h-[44px] sm:min-h-0 ${
-                  activeTab === tab.id
-                    ? 'bg-gray-800 text-white'
-                    : 'text-gray-400 hover:text-gray-200'
-                }`}
-              >
-                <span className="hidden sm:inline">{tab.label}</span>
-                <span className="sm:hidden">{tab.shortLabel}</span>
-              </button>
-            ))}
-          </nav>
-        </div>
-
-        {/* Status + Settings gear */}
-        <div className="flex items-center gap-3">
-          {health && (
-            <>
-              <div className="hidden md:flex items-center gap-3">
-                <span className="text-xs text-gray-400">
-                  AbuseIPDB: {formatAbuseIPDB(health.abuseipdb)}
-                </span>
-                <span className="text-xs text-gray-600">|</span>
-                <span className="text-xs text-gray-400">
-                  MaxMind: {formatShortDate(health.maxmind_last_update)}
-                </span>
-                <span className="text-xs text-gray-600">|</span>
-                <span className="text-xs text-gray-400">
-                  Next pull: {formatShortDate(health.maxmind_next_update)}
-                </span>
-                <span className="text-xs text-gray-600">|</span>
-                <span className="text-xs text-gray-400">
-                  {health.total_logs?.toLocaleString()} logs
-                </span>
-              </div>
-              {health.ingestion?.stats?.dropped > 0 && <button type="button"
-                onClick={() => setActiveTab('operations')}
-                className="text-xs text-amber-300 hover:text-amber-200"
-                title="The receiver snapshot reports cumulative collection loss in its session. Open Collection health for current status and details.">
-                Collection loss: {health.ingestion.stats.dropped.toLocaleString()}
-              </button>}
-              {collection.attentionRequired && !(health.ingestion?.stats?.dropped > 0) && <button type="button"
-                onClick={() => setActiveTab('operations')}
-                className="text-xs text-amber-300 hover:text-amber-200"
-                title="Collection delay, errors, missing events or an unavailable snapshot need attention. Open Collection health.">
-                Collection needs attention
-              </button>}
-              {collection.processing && !collection.attentionRequired && <button type="button"
-                onClick={() => setActiveTab('operations')}
-                className="hidden sm:inline text-xs text-gray-400 hover:text-gray-200"
-                title="Recent events are being collected and written. This is normal processing. Open Collection health.">
-                Processing recent events
-              </button>}
-              <div className="relative" ref={statusRef}>
-                <button
-                  type="button"
-                  onClick={() => setShowStatusTooltip(v => !v)}
-                  className="flex items-center justify-center w-6 h-6 -m-1"
-                  aria-label="System status"
-                  title={health.status !== 'ok' ? 'API/database health is not OK.' : health.ingestion?.stats?.dropped > 0 ? 'API/database reachable. Known collection loss was reported during this receiver session; this does not establish a current outage.' : collection.attentionRequired ? 'API/database reachable. Collection needs attention; open Collection health for details.' : 'API/database reachable. This does not confirm complete log collection.'}
-                >
-                  <span className={`w-1.5 h-1.5 rounded-full ${
-                    health.status !== 'ok' ? 'bg-red-400' : collection.attentionRequired ? 'bg-amber-400' : 'bg-emerald-400'
-                  }`} />
-                </button>
-                {showStatusTooltip && (
-                  <div className="md:hidden absolute right-0 top-full mt-1 w-52 bg-gray-950 border border-gray-700 rounded-lg shadow-lg z-30 p-3">
-                    <div className="text-xs text-gray-300 font-medium mb-2">System Status</div>
-                    <div className="text-xs text-gray-400 space-y-1">
-                      <div>{health.status === 'ok' ? 'API/database reachable' : 'API/database health not OK'}</div>
-                      <div>Collection completeness is separate from API/database availability.</div>
-                      {health.ingestion?.stats?.dropped > 0 && <div className="text-amber-300">{health.ingestion.stats.dropped.toLocaleString()} cumulative dropped rows/packets reported this receiver session.</div>}
-                      <div>AbuseIPDB: {formatAbuseIPDB(health.abuseipdb)}</div>
-                      <div>MaxMind: {formatShortDate(health.maxmind_last_update)}</div>
-                      <div>Next pull: {formatShortDate(health.maxmind_next_update)}</div>
-                      <div>{health.total_logs?.toLocaleString()} logs</div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-          <button
-            onClick={toggleTheme}
-            className="p-1.5 rounded hover:bg-gray-800 text-gray-400 hover:text-gray-200 transition-colors"
-            title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-          >
-            {theme === 'dark' ? (
-              <svg className="w-4 h-4" viewBox="0 0 20 20" fill="currentColor">
-                <path fillRule="evenodd" d="M10 2a1 1 0 011 1v1a1 1 0 11-2 0V3a1 1 0 011-1zm4 8a4 4 0 11-8 0 4 4 0 018 0zm-.464 4.95l.707.707a1 1 0 001.414-1.414l-.707-.707a1 1 0 00-1.414 1.414zm2.12-10.607a1 1 0 010 1.414l-.706.707a1 1 0 11-1.414-1.414l.707-.707a1 1 0 011.414 0zM17 11a1 1 0 100-2h-1a1 1 0 100 2h1zm-7 4a1 1 0 011 1v1a1 1 0 11-2 0v-1a1 1 0 011-1zM5.05 6.464A1 1 0 106.465 5.05l-.708-.707a1 1 0 00-1.414 1.414l.707.707zm1.414 8.486l-.707.707a1 1 0 01-1.414-1.414l.707-.707a1 1 0 011.414 1.414zM4 11a1 1 0 100-2H3a1 1 0 000 2h1z" clipRule="evenodd" />
-              </svg>
-            ) : (
-              <svg className="w-4 h-4" viewBox="0 0 20 20" fill="currentColor">
-                <path d="M17.293 13.293A8 8 0 016.707 2.707a8.001 8.001 0 1010.586 10.586z" />
-              </svg>
-            )}
-          </button>
-          {authState === 'authenticated' && (
-            <button
-              onClick={() => { authLogout().catch(() => { /* intentional: always proceed to login screen even if server unreachable */ }); setAuthState('login') }}
-              className="p-1.5 rounded hover:bg-gray-800 text-gray-400 hover:text-gray-200 transition-colors"
-              title="Sign Out"
-            >
-              <svg className="w-4 h-4" viewBox="0 0 20 20" fill="currentColor">
-                <path fillRule="evenodd" d="M3 3a1 1 0 00-1 1v12a1 1 0 102 0V4a1 1 0 00-1-1zm10.293 9.293a1 1 0 001.414 1.414l3-3a1 1 0 000-1.414l-3-3a1 1 0 10-1.414 1.414L14.586 9H7a1 1 0 100 2h7.586l-1.293 1.293z" clipRule="evenodd" />
-              </svg>
-            </button>
-          )}
-          <button
-            onClick={() => setShowSettings(true)}
-            className="p-1.5 rounded hover:bg-gray-800 text-gray-400 hover:text-gray-200 transition-colors"
-            title="Settings"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="w-4 h-4">
-              <line x1="3.5" y1="5" x2="20.5" y2="5" />
-              <circle cx="9" cy="5" r="2" />
-              <line x1="3.5" y1="12" x2="20.5" y2="12" />
-              <circle cx="15" cy="12" r="2" />
-              <line x1="3.5" y1="19" x2="20.5" y2="19" />
-              <circle cx="7" cy="19" r="2" />
-            </svg>
-          </button>
-        </div>
-      </header>
-
-      {/* Content */}
-      <ExclusionProfiles activeTab={activeTab} />
-      <main className="flex-1 overflow-hidden">
+      <ConsoleHeader activeTab={activeTab} navigate={navigate} health={health} failed={Boolean(healthPoll.error)}
+        theme={theme} toggleTheme={toggleTheme} embedded={isEmbedded} settings={() => setShowSettings(true)}
+        logout={authState === 'authenticated' ? signOut : null} />
+      <ProfileNotice activeTab={activeTab} />
+      <main className="flex-1 min-h-0 overflow-hidden">
+        <ProfileGate activeTab={activeTab}>
+        <ViewBoundary key={drillSource === 'flow-view' ? 'flow-view' : activeTab}>
         {activeTab === 'logs' && <LogStream version={health?.version} latestRelease={latestRelease} maxFilterDays={maxFilterDays} drillFilters={logsDrill} onDrillConsumed={clearLogsDrill} interfaces={allInterfaces} onPauseChange={onLogsPauseChange} uiSettings={uiSettings} />}
         <Suspense fallback={<DashboardSkeleton />}>
           {activeTab === 'dashboard' && <Dashboard maxFilterDays={maxFilterDays} />}
-          {activeTab === 'operations' && <Operations />}
+          {activeTab === 'operations' && <Operations healthRequest={healthRequest} databasePoll={healthPoll} />}
         </Suspense>
         <Suspense fallback={<FlowViewSkeleton />}>
           {(activeTab === 'flow-view' || drillSource === 'flow-view') && (
@@ -905,6 +727,8 @@ export default function App() {
         <Suspense fallback={<ThreatMapSkeleton />}>
           {activeTab === 'threat-map' && <ThreatMap maxFilterDays={maxFilterDays} flyTo={mapFlyTo} onFlyToDone={clearMapFlyTo} />}
         </Suspense>
+        </ViewBoundary>
+        </ProfileGate>
       </main>
     </div>
     </ExclusionProfileProvider>

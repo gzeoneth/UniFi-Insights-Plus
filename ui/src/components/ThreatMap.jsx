@@ -1,3 +1,4 @@
+import './traffic.css'
 import { useState, useEffect, useRef, useCallback } from 'react'
 import maplibregl from 'maplibre-gl'
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-csp-worker?url'
@@ -80,8 +81,15 @@ function cleanupLayers(map) {
 /** Apply heatmap or cluster layers to the map (with auto-retry on failure) */
 function applyLayers(map, geoData, view, _retry) {
   try {
+    // A periodic refresh can update the existing GeoJSON source. Only a
+    // change of renderer or empty scope needs to tear down the layers.
+    const source = map.getSource('threats')
+    const ready = view === 'heatmap' ? map.getLayer('heat-points') : map.getLayer('unclustered-point')
+    if (geoData?.features?.length && ready && source?.setData) {
+      source.setData(geoData)
+      return
+    }
     cleanupLayers(map)
-
     if (!geoData?.features?.length) return
 
     if (view === 'heatmap') {
@@ -208,6 +216,7 @@ export default function ThreatMap({ maxFilterDays, flyTo, onFlyToDone }) {
   const mapContainer = useRef(null)
   const mapRef = useRef(null)
   const flyToMarkerRef = useRef(null)
+  const popupTimer = useRef(null)
   const [timeRange, setTimeRange, visibleRanges] = useTimeRange(maxFilterDays)
   const [mode, setMode] = usePreference('unifi-log-insight:map-mode', 'threats', value => MODES.some(mode => mode.id === value))
   const [view, setView] = usePreference('unifi-log-insight:map-view', 'heatmap', value => VIEWS.some(view => view.id === value))
@@ -230,7 +239,7 @@ export default function ThreatMap({ maxFilterDays, flyTo, onFlyToDone }) {
   }
 
   const { data: geoData, loading, error: geoError, refresh: refreshGeo } = useSerializedPoll({
-    params: geoParams, fetcher: fetchThreatGeo, intervalMs: 60000,
+    params: geoParams, fetcher: fetchThreatGeo, intervalMs: 60000, cancelObsolete: true,
   })
   useEffect(() => { setSidebarLocation(null) }, [timeRange, timeFrom, timeTo, mode])
 
@@ -272,10 +281,10 @@ export default function ThreatMap({ maxFilterDays, flyTo, onFlyToDone }) {
       const source = map.getSource('threats')
       if (!source) return
       const clusterId = features[0].properties.cluster_id
-      source.getClusterExpansionZoom(clusterId, (err, zoom) => {
-        if (err || !map.getSource('threats')) return
+      source.getClusterExpansionZoom(clusterId).then(zoom => {
+        if (mapRef.current !== map || map.getSource('threats') !== source) return
         map.easeTo({ center: features[0].geometry.coordinates, zoom })
-      })
+      }).catch(() => { /* The cluster may have disappeared on refresh. */ })
     })
 
     map.on('click', 'unclustered-point', (e) => {
@@ -348,6 +357,9 @@ export default function ThreatMap({ maxFilterDays, flyTo, onFlyToDone }) {
     mapRef.current = map
 
     return () => {
+      clearTimeout(popupTimer.current)
+      flyToMarkerRef.current?.remove()
+      flyToMarkerRef.current = null
       mapRef.current = null
       map.remove()
     }
@@ -434,14 +446,13 @@ export default function ThreatMap({ maxFilterDays, flyTo, onFlyToDone }) {
 
     map.flyTo({ center: [flyTo.lon, flyTo.lat], zoom: 8, duration: 1500 })
 
-    // Show popup after fly animation
-    const popupTimeout = setTimeout(() => marker.togglePopup(), 1600)
-
-    // Reset flyTo prop immediately to prevent re-triggering; the flyTo
-    // animation (1500ms) and popup open (1600ms setTimeout) complete async.
-    if (onFlyToDone) onFlyToDone()
-
-    return () => clearTimeout(popupTimeout)
+    // The parent consumes the flyTo prop immediately. Keep the timer tied
+    // to the marker lifetime, or that re-render cancels the popup.
+    clearTimeout(popupTimer.current)
+    popupTimer.current = setTimeout(() => {
+      if (flyToMarkerRef.current === marker && !marker.getPopup()?.isOpen()) marker.togglePopup()
+    }, 1600)
+    onFlyToDone?.()
   }, [flyTo, onFlyToDone])
 
   // Watch for theme changes

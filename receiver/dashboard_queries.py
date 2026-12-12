@@ -54,11 +54,17 @@ def overview_result(rows):
 
 
 def series_query(bucket, scope, *, source='logs'):
-    if bucket not in ('hour', 'day', 'week', 'month'):
+    if bucket in ('5m', '15m'):
+        # Fixed UTC boundaries stay aligned between refreshes. Both raw and
+        # projected timestamps are timestamptz. PostgreSQL 14+ supports date_bin.
+        period = f"date_bin(interval '{bucket[:-1]} minutes', timestamp, 'epoch'::timestamptz)"
+    elif bucket in ('hour', 'day', 'week', 'month'):
+        period = f"date_trunc('{bucket}', timestamp)"
+    else:
         raise ValueError('unsupported dashboard bucket')
     where, params = scope
     return f"""
-        SELECT date_trunc('{bucket}', timestamp) AS period, COUNT(*) AS total,
+        SELECT {period} AS period, COUNT(*) AS total,
                COUNT(*) FILTER (WHERE log_type = 'firewall' AND rule_action IS NOT NULL) AS action_events,
                COUNT(*) FILTER (WHERE log_type = 'firewall' AND rule_action = 'allow') AS allow,
                COUNT(*) FILTER (WHERE log_type = 'firewall' AND rule_action = 'block') AS block,

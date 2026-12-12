@@ -63,7 +63,15 @@ const tokenError = document.getElementById('token-error');
 let initialTabInjection = true;
 let initialFlowEnrichment = true;
 let setupAuthHint = false;    // localhost probe result — setup view only
-let serverAuthEnabled = false; // /api/auth/status on connected server — token section visibility
+// A reset or reconnect invalidates delayed messages from the previous server.
+let connectionRevision = 0;
+const controllerCard = controllerStatus.closest('.section-card');
+const featureToggles = connectedView.querySelector('.toggles');
+const pendingStats = document.createElement('p');
+pendingStats.className = 'hint';
+pendingStats.setAttribute('role', 'status');
+trafficOverview.after(pendingStats);
+statusText.setAttribute('aria-live', 'polite');
 const PERMISSION_RETRY_DELAYS_MS = [0, 120, 300, 700];
 const POPUP_LOG_PREFIX = '[ULI][Popup]';
 // Loaded by url-utils.js <script> in popup.html — always available.
@@ -226,11 +234,14 @@ function setControllerPermissionState(hasPermission) {
 
 async function init() {
   popupLog('init start');
-  await syncPopupTheme();
+  const revision = ++connectionRevision;
+  // A slow content-script reply must not block configured navigation.
+  void syncPopupTheme();
   try {
     const resp = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' });
+    if (revision !== connectionRevision) return;
     if (!resp || !resp.ok || !resp.data) {
-      popupWarn('GET_CONFIG failed; switching to setup', { response: resp });
+      popupWarn('GET_CONFIG failed; switching to setup');
       showSetup();
       return;
     }
@@ -248,8 +259,9 @@ async function init() {
       return;
     }
 
-    await showConnected(settings);
+    await showConnected(settings, revision);
   } catch (err) {
+    if (revision !== connectionRevision) return;
     console.error('Popup init error:', err);
     showSetup();
   }
@@ -258,6 +270,8 @@ async function init() {
 // -- Setup View --
 
 function showSetup() {
+  statusDot.className = 'status-dot';
+  statusText.textContent = 'Setup';
   setupView.hidden = false;
   connectedView.hidden = true;
   authGateView.hidden = true;
@@ -343,50 +357,74 @@ function showSetupError(msg) {
 
 // -- Connected View --
 
-async function showConnected(settings) {
-  setupView.hidden = true;
-  connectedView.hidden = true;
-  authGateView.hidden = true;
+async function readPopupState(type) {
+  try {
+    return await chrome.runtime.sendMessage({ type }) || {};
+  } catch {
+    popupWarn(type, 'unavailable');
+    return {};
+  }
+}
 
-  const baseUrl = settings.logInsightUrl;
+async function showConnected(settings, revision = ++connectionRevision) {
+  const baseUrl = settings.logInsightUrl.replace(/\/+$/, '');
   const extVersion = chrome.runtime.getManifest().version;
 
-  // Check if auth is required and no token is configured.
-  // Use allSettled so one failure doesn't discard the others.
-  let healthResp = {}, trafficResp = {}, tokenResp = {}, authStatusResp = {};
-  const [healthResult, trafficResult, tokenResult, authStatusResult] = await Promise.allSettled([
-    chrome.runtime.sendMessage({ type: 'HEALTH_CHECK' }),
-    chrome.runtime.sendMessage({ type: 'TRAFFIC_STATS' }),
-    chrome.runtime.sendMessage({ type: 'GET_API_TOKEN' }),
-    chrome.runtime.sendMessage({ type: 'AUTH_STATUS' }), // no url → uses configured server (cf. refreshSetupAuthHint for localhost probe)
+  // The configured app can be opened immediately, even when the overview
+  // query is slow. Only show returned data; keep settings behind the auth gate.
+  openDashboard.href = baseUrl + '/#dashboard';
+  openThreatMap.href = baseUrl + '/#threat-map';
+  openLogs.href = baseUrl + '/#logs';
+  setupView.hidden = true;
+  authGateView.hidden = true;
+  trafficOverview.hidden = true;
+  controllerCard.hidden = true;
+  tokenSection.hidden = true;
+  featureToggles.hidden = true;
+  reloadBar.hidden = true;
+  versionFooter.hidden = true;
+  statusDot.className = 'status-dot';
+  statusText.textContent = 'Checking…';
+  pendingStats.textContent = 'Loading traffic overview…';
+  pendingStats.hidden = false;
+  connectedView.hidden = false;
+
+  const healthCheck = readPopupState('HEALTH_CHECK').then(response => {
+    if (revision === connectionRevision) {
+      const reachable = response.ok && response.data;
+      statusDot.className = reachable ? 'status-dot connected' : 'status-dot disconnected';
+      statusText.textContent = reachable ? 'Connected' : 'Unreachable';
+      versionFooter.textContent = reachable
+        ? `App: ${response.data.version}  |  Extension: ${extVersion}`
+        : `Extension: ${extVersion}`;
+      versionFooter.hidden = false;
+    }
+    return response;
+  });
+  const trafficCheck = readPopupState('TRAFFIC_STATS').then(response => {
+    if (revision === connectionRevision && response.ok && response.data) {
+      const traffic = response.data;
+      totalLogs.textContent = formatNumber(traffic.total);
+      statAllowed.textContent = formatNumber(traffic.allowed);
+      statBlocked.textContent = formatNumber(traffic.blocked);
+      statThreats.textContent = formatNumber(traffic.threats);
+      renderDirections(traffic.by_direction || {});
+      pendingStats.hidden = true;
+      trafficOverview.hidden = false;
+    }
+    return response;
+  });
+  const [healthResp, trafficResp, tokenResp, authStatusResp] = await Promise.all([
+    healthCheck, trafficCheck, readPopupState('GET_API_TOKEN'), readPopupState('AUTH_STATUS'),
   ]);
-  if (healthResult.status === 'fulfilled') {
-    healthResp = healthResult.value || {};
-  } else {
-    popupWarn('HEALTH_CHECK failed:', healthResult.reason?.message);
-  }
-  if (trafficResult.status === 'fulfilled') {
-    trafficResp = trafficResult.value || {};
-  } else {
-    popupWarn('TRAFFIC_STATS failed:', trafficResult.reason?.message);
-  }
-  if (tokenResult.status === 'fulfilled') {
-    tokenResp = tokenResult.value || {};
-  } else {
-    popupWarn('GET_API_TOKEN failed:', tokenResult.reason?.message);
-  }
-  if (authStatusResult.status === 'fulfilled') {
-    authStatusResp = authStatusResult.value || {};
-  } else {
-    popupWarn('AUTH_STATUS failed:', authStatusResult.reason?.message);
-  }
+  if (revision !== connectionRevision) return;
 
   const serverReachable = healthResp.ok && healthResp.data;
   const authRejected = !!trafficResp.authRequired; // 401 from traffic stats
   const hasToken = tokenResp.ok && tokenResp.token;
 
   // Determine auth state from /api/auth/status, fall back to protocol heuristic
-  serverAuthEnabled = (authStatusResp.ok && authStatusResp.data)
+  const serverAuthEnabled = (authStatusResp.ok && authStatusResp.data)
     ? !!authStatusResp.data.auth_enabled_effective
     : /^https:\/\//i.test(baseUrl);
 
@@ -403,15 +441,17 @@ async function showConnected(settings) {
     }
     authGateVersion.textContent = `App: ${healthResp.data.version}  |  Extension: ${extVersion}`;
     authGateVersion.hidden = false;
-    if (!isHttp) authGateTokenInput.focus();
+    connectedView.hidden = true;
     authGateView.hidden = false;
+    statusDot.className = 'status-dot warning';
+    statusText.textContent = 'API key required';
+    if (!isHttp) authGateTokenInput.focus();
     return;
   }
 
-  // Quick links
-  openDashboard.href = baseUrl;
-  openThreatMap.href = baseUrl + '/#threat-map';
-  openLogs.href = baseUrl + '/#logs';
+  pendingStats.hidden = true;
+  controllerCard.hidden = false;
+  featureToggles.hidden = false;
 
   // Reset controller section
   controllerDisplay.hidden = true;
@@ -422,9 +462,9 @@ async function showConnected(settings) {
   controllerImg.hidden = true;
 
   // Load gateway device image from Log Insight API
-  controllerImg.src = `${baseUrl}/api/unifi/gateway-image`;
-  controllerImg.onload = () => { controllerImg.hidden = false; };
+  controllerImg.onload = () => { if (revision === connectionRevision) controllerImg.hidden = false; };
   controllerImg.onerror = () => { controllerImg.hidden = true; };
+  controllerImg.src = `${baseUrl}/api/unifi/gateway-image`;
 
   const ctrlUrl = settings.controllerUrl;
 
@@ -434,20 +474,13 @@ async function showConnected(settings) {
     controllerDisplay.hidden = false;
 
     const origin = toOriginPattern(ctrlUrl);
-    let hasPermission = false;
-    if (origin) {
-      hasPermission = await hasPermissionWithRetry(origin);
-      try {
-        const pending = await chrome.storage.local.get('pendingOrigin');
-        popupLog('showConnected controller state', {
-          controllerUrl: ctrlUrl, origin, hasPermission,
-          pendingOrigin: pending.pendingOrigin || null,
-        });
-      } catch (err) {
-        popupWarn('failed to read pendingOrigin', { error: err?.message });
+    // Browser permission propagation can take a second. It only affects
+    // the controller card, so it need not delay traffic or status updates.
+    hasPermissionWithRetry(origin).then(hasPermission => {
+      if (revision === connectionRevision && !controllerDisplay.hidden && controllerUrl.title === ctrlUrl) {
+        setControllerPermissionState(hasPermission);
       }
-    }
-    setControllerPermissionState(hasPermission);
+    });
   } else {
     controllerEdit.hidden = false;
     controllerStatus.textContent = 'Not Set';
@@ -455,31 +488,10 @@ async function showConnected(settings) {
     controllerStatus.hidden = false;
   }
 
-  // Status + traffic
-  if (serverReachable) {
-    statusDot.className = 'status-dot connected';
-    statusText.textContent = 'Connected';
-    versionFooter.textContent = `App: ${healthResp.data.version}  |  Extension: ${extVersion}`;
-    versionFooter.hidden = false;
-  } else {
-    statusDot.className = 'status-dot disconnected';
-    statusText.textContent = 'Unreachable';
-    versionFooter.textContent = `Extension: ${extVersion}`;
-    versionFooter.hidden = false;
+  if (!trafficResp.ok && serverReachable) {
+    pendingStats.textContent = 'Traffic overview unavailable.';
+    pendingStats.hidden = false;
   }
-
-  if (trafficResp.ok && trafficResp.data) {
-    const t = trafficResp.data;
-    totalLogs.textContent = formatNumber(t.total);
-    statAllowed.textContent = formatNumber(t.allowed);
-    statBlocked.textContent = formatNumber(t.blocked);
-    statThreats.textContent = formatNumber(t.threats);
-    renderDirections(t.by_direction || {});
-    trafficOverview.hidden = false;
-  }
-
-  // Hide token section entirely when auth is not enabled on the server
-  tokenSection.hidden = !serverAuthEnabled;
 
   // API Token section — upgrade validation state if traffic stats succeeded
   const tokenValidated = tokenResp.validated !== false
@@ -487,10 +499,12 @@ async function showConnected(settings) {
   if (hasToken && !tokenResp.validated && tokenValidated) {
     // Token was unvalidated but traffic stats now succeeded — persist upgrade
     try { await chrome.storage.local.set({ apiTokenValidated: true }); } catch (err) {
-      popupWarn('failed to persist apiTokenValidated upgrade', { error: err?.message, tokenValidated, hasToken });
+      popupWarn('failed to persist validation state', { error: err?.message });
     }
+    if (revision !== connectionRevision) return;
   }
 
+  tokenSection.hidden = !serverAuthEnabled;
   if (hasToken) {
     tokenPreview.textContent = formatTokenPreview(tokenResp.token);
     tokenDisplay.hidden = false;
@@ -510,8 +524,6 @@ async function showConnected(settings) {
     tokenStatus.className = 'status-pill pending';
     tokenStatus.hidden = false;
   }
-
-  connectedView.hidden = false;
 }
 
 // -- Grant Access --
@@ -685,6 +697,7 @@ reloadBtn.addEventListener('click', async () => {
 // -- Reset --
 
 async function performDisconnect() {
+  connectionRevision++;
   try {
     const perms = await chrome.permissions.getAll();
     const dynamicOrigins = (perms.origins || []).filter(o =>
@@ -701,7 +714,6 @@ async function performDisconnect() {
   await chrome.storage.local.remove(['pendingOrigin', 'health']);
   await chrome.runtime.sendMessage({ type: 'DISCONNECT' });
   setupAuthHint = false;
-  serverAuthEnabled = false;
   showSetup();
   refreshSetupAuthHint(); // async — re-renders if hint changes
 }
@@ -837,4 +849,6 @@ async function loadDebug() {
 // -- Start --
 
 init().catch(e => console.error('[ULI] init failed:', e));
-loadDebug().catch(e => console.error('[ULI] loadDebug failed:', e));
+document.querySelector('.debug-details')?.addEventListener('toggle', event => {
+  if (event.currentTarget.open) void loadDebug();
+});

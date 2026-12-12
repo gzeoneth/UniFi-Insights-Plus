@@ -12,7 +12,7 @@ vi.mock('maplibre-gl', () => ({ default: {
     on(event, handler) { if (typeof handler === 'function') this.handlers[event] = handler } once() {} off() {} addControl() {} remove() {} triggerRepaint() {}
     isStyleLoaded() { return true }
     getSource() { return this.source }
-    addSource(_id, value) { this.source = value }
+    addSource(_id, value) { this.source = { ...value, setData: vi.fn() } }
     removeSource() { this.source = null }
     getLayer(id) { return this.layers.has(id) }
     addLayer(layer) { this.layers.add(layer.id) }
@@ -94,3 +94,16 @@ describe('Threat Map queries', () => {
     expect(fetchThreatGeo.mock.calls[0][0]).toMatchObject({ time_range: '24h', time_from: null, time_to: null, mode: 'threats' })
     expect(maps[0].options).toMatchObject({ center: [20, 20], zoom: 1.5 })
   })
+
+it('reuses the existing map source on refresh and rebuilds on a renderer switch', async () => {
+  const next = { ...data, summary: { total_points: 2, total_events: 7 } }
+  fetchThreatGeo.mockResolvedValueOnce(data).mockResolvedValue(next)
+  render(<ThreatMap />); await flush()
+  const source = maps[0].source
+  await advance(60000)
+  expect(maps[0].source).toBe(source)
+  expect(source.setData).toHaveBeenCalledWith(next)
+  fireEvent.click(screen.getByRole('button', { name: 'Clusters' }))
+  expect(maps[0].source).not.toBe(source)
+  expect(maps[0].source.cluster).toBe(true)
+})

@@ -74,7 +74,8 @@ export default function TopIPPairs({ filters, refreshKey, sankeyFilter, onClearS
         dst_ip: pair.dst_ip,
         dst_port: pair.dst_port,
         protocol: pair.protocol,
-        service: pair.service_name,
+        // Service is an aggregate label, not part of the pair key. Only
+        // carry a service constraint when it was present in params.
         time_range: filters.time_range,
         time_from: filters.time_from || undefined,
         time_to: filters.time_to || undefined,
@@ -140,14 +141,14 @@ export default function TopIPPairs({ filters, refreshKey, sankeyFilter, onClearS
 
       {error ? <p role="alert" className="p-4 text-sm text-red-400">{error.status === 400 ? error.message : 'Could not load IP pairs for the current filters. Refresh to try again.'}</p> : loading ? (
         <div className="overflow-y-auto overflow-x-hidden min-h-0 flex-1 animate-pulse">
-          <table className="w-full table-fixed">
+          <table className="pair-table w-full table-fixed">
             <thead>
               <tr className="text-xs text-gray-500 uppercase tracking-wider">
                 <th className="text-left px-2 py-2 font-medium w-[30%] sm:w-[25%]">Source</th>
                 <th className="text-left px-2 py-2 font-medium w-[30%] sm:w-[25%]">Destination</th>
-                <th className="text-left px-3 py-2 font-medium w-[20%] sm:w-[16%]">Port/Proto</th>
+                <th className="text-left px-3 py-2 font-medium w-[20%] sm:w-[16%]">Port</th>
                 <th className="text-left px-3 py-2 font-medium hidden sm:table-cell sm:w-[14%]">Service</th>
-                <th className="text-left px-3 py-2 font-medium w-[20%] sm:w-[20%]">Action</th>
+                <th className="text-left px-3 py-2 font-medium w-[20%] sm:w-[20%]">Events</th>
               </tr>
             </thead>
             <tbody>
@@ -167,38 +168,44 @@ export default function TopIPPairs({ filters, refreshKey, sankeyFilter, onClearS
         <div className="p-4 text-center text-xs text-gray-500">No flow data for this time range</div>
       ) : (
         <div className="overflow-y-auto overflow-x-hidden min-h-0 flex-1 text-xs">
-          <table className="w-full table-fixed">
+          <table className="pair-table w-full table-fixed">
             <thead>
               <tr className="text-xs text-gray-500 uppercase tracking-wider">
                 <th className="text-left px-2 py-2 font-medium whitespace-nowrap w-[30%] sm:w-[25%]">Source</th>
                 <th className="text-left px-2 py-2 font-medium whitespace-nowrap w-[30%] sm:w-[25%]">Destination</th>
-                <th className="text-left px-3 py-2 font-medium whitespace-nowrap w-[20%] sm:w-[16%]">Port/Proto</th>
+                <th className="text-left px-3 py-2 font-medium whitespace-nowrap w-[20%] sm:w-[16%]">Port</th>
                 <th className="text-left px-3 py-2 font-medium whitespace-nowrap hidden sm:table-cell sm:w-[14%]">Service</th>
-                <th className="text-left px-3 py-2 font-medium whitespace-nowrap w-[20%] sm:w-[20%]">Action</th>
+                <th className="text-left px-3 py-2 font-medium whitespace-nowrap w-[20%] sm:w-[20%]">Events</th>
               </tr>
             </thead>
             <tbody>
               {pairs.map((p, i) => {
                 const { srcSubline, dstSubline } = resolveIpSublines(p)
+                const other = (p.total_count ?? 0) - (p.allow_count ?? 0) - (p.block_count ?? 0)
                 return (
                 <tr
                   key={i}
                   onClick={() => drillToLogs(p)}
+                  tabIndex={0}
+                  aria-label={`Open logs for ${p.src_ip} to ${p.dst_ip} on port ${p.dst_port}`}
+                  onKeyDown={e => {
+                    if (e.currentTarget === e.target && e.key === 'Enter') drillToLogs(p)
+                  }}
                   className="border-t border-gray-800/50 hover:bg-gray-800/30 cursor-pointer transition-colors"
                 >
                   <td className="px-2 py-1.5 align-middle min-w-0">
-                    <div onClick={onIpClick ? (e) => { e.stopPropagation(); onIpClick(p.src_ip, i) } : undefined}
-                         className={onIpClick ? 'cursor-pointer ip-clickable' : ''}>
+                    <button type="button" aria-label={"Inspect " + p.src_ip} onClick={onIpClick ? (e) => { e.stopPropagation(); onIpClick(p.src_ip, i) } : undefined}
+                         className={onIpClick ? 'text-left max-w-full cursor-pointer ip-clickable' : ''}>
                       <IPCell ip={p.src_ip} deviceName={p.src_device_name} subline={srcSubline} />
-                    </div>
+                    </button>
                   </td>
                   <td className="px-2 py-1.5 align-middle min-w-0">
                     <div className="flex items-start gap-1.5 min-w-0">
                       <span className="text-gray-600 pt-0.5 shrink-0">&rarr;</span>
-                      <div onClick={onIpClick ? (e) => { e.stopPropagation(); onIpClick(p.dst_ip, i) } : undefined}
-                           className={`min-w-0 ${onIpClick ? 'cursor-pointer ip-clickable' : ''}`}>
+                      <button type="button" aria-label={"Inspect " + p.dst_ip} onClick={onIpClick ? (e) => { e.stopPropagation(); onIpClick(p.dst_ip, i) } : undefined}
+                           className={`min-w-0 ${onIpClick ? 'text-left max-w-full cursor-pointer ip-clickable' : ''}`}>
                         <IPCell ip={p.dst_ip} deviceName={p.dst_device_name} subline={dstSubline} />
-                      </div>
+                      </button>
                     </div>
                   </td>
                   <td className="px-3 py-1.5 text-gray-300 font-mono text-[11px] whitespace-nowrap">
@@ -210,15 +217,20 @@ export default function TopIPPairs({ filters, refreshKey, sankeyFilter, onClearS
                     </div>
                   </td>
                   <td className="px-3 py-1.5 whitespace-nowrap">
-                    <div className="flex items-center flex-nowrap gap-1">
+                    <div className="flex items-center flex-wrap gap-1">
                       {p.allow_count > 0 && (
-                        <span className="px-1.5 py-0.5 rounded text-xs font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                          {formatNumber(p.allow_count)}
+                        <span title="Allowed" className="px-1.5 py-0.5 rounded text-xs font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                          <span className="sr-only">Allowed </span>{formatNumber(p.allow_count)}
                         </span>
                       )}
                       {p.block_count > 0 && (
-                        <span className="px-1.5 py-0.5 rounded text-xs font-medium bg-red-500/20 text-red-400 border border-red-500/40">
-                          {formatNumber(p.block_count)}
+                        <span title="Blocked" className="px-1.5 py-0.5 rounded text-xs font-medium bg-red-500/20 text-red-400 border border-red-500/40">
+                          <span className="sr-only">Blocked </span>{formatNumber(p.block_count)}
+                        </span>
+                      )}
+                      {other > 0 && (
+                        <span title="Other actions" className="px-1.5 py-0.5 rounded text-xs bg-gray-800 text-gray-300">
+                          <span className="sr-only">Other actions </span>{formatNumber(other)}
                         </span>
                       )}
                     </div>

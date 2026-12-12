@@ -14,7 +14,7 @@ from urllib.parse import unquote
 from fastapi import FastAPI, HTTPException
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from ui_assets import UIAssets
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response as StarletteResponse
@@ -343,7 +343,7 @@ STATIC_DIR = '/app/static'
 
 if os.path.exists(STATIC_DIR):
     # Mount static assets (JS, CSS, images)
-    app.mount("/assets", StaticFiles(directory=os.path.join(STATIC_DIR, "assets")), name="assets")
+    app.mount("/assets", UIAssets(directory=os.path.join(STATIC_DIR, "assets")), name="assets")
 
     # SPA catch-all: serve index.html for any non-API route
     _static_root = Path(STATIC_DIR).resolve()
@@ -356,7 +356,7 @@ if os.path.exists(STATIC_DIR):
         resolved = (_static_root / decoded).resolve()
         if resolved != _static_root and not str(resolved).startswith(str(_static_root) + os.sep):
             return FileResponse(_static_root / "index.html", headers=_NO_CACHE)
-        if decoded and resolved.is_file():
+        if decoded and resolved != _static_root / "index.html" and resolved.is_file():
             return FileResponse(resolved)
         # Otherwise serve index.html for SPA routing
         return FileResponse(_static_root / "index.html", headers=_NO_CACHE)

@@ -25,10 +25,14 @@ logger = logging.getLogger('api.setup')
 router = APIRouter()
 
 
-def _read_dismissed_list(config_key: str) -> list:
-    """Read a toast-dismissal list, coercing legacy boolean True → []."""
-    val = get_config(enricher_db, config_key, [])
-    return val if isinstance(val, list) else []
+def _read_settings(defaults):
+    """Fetch exactly the public fields of one settings response in one read."""
+    with enricher_db.get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT key, value FROM system_config WHERE key = ANY(%s)", [list(defaults)])
+        stored = dict(cur.fetchall())
+    # Never expose unrelated configuration rows. Preserve explicit false, 0,
+    # and JSON null values, using defaults only for absent keys.
+    return {key: stored.get(key, default) for key, default in defaults.items()}
 
 
 def _prune_dismissed(config_key: str, configured_ifaces: set) -> None:
@@ -51,31 +55,29 @@ def _prune_dismissed(config_key: str, configured_ifaces: set) -> None:
 def get_current_config():
     """Return current system configuration."""
     from enrichment import _resolve_rdns_enabled
-    return {
-        "wan_interfaces": get_config(enricher_db, "wan_interfaces", ["ppp0"]),
-        "interface_labels": get_config(enricher_db, "interface_labels", {}),
-        "setup_complete": get_config(enricher_db, "setup_complete", False),
-        "config_version": get_config(enricher_db, "config_version", 1),
-        "upgrade_v2_dismissed": get_config(enricher_db, "upgrade_v2_dismissed", False),
-        "unifi_enabled": unifi_api.enabled,
-        "wizard_path": get_config(enricher_db, "wizard_path", None),
-        "vpn_networks": get_config(enricher_db, "vpn_networks", {}),
-        "wan_ip_by_iface": get_config(enricher_db, "wan_ip_by_iface", {}),
-        # vpn_toast_dismissed was previously a boolean (True = dismiss all).
-        # It now stores a list of dismissed interface names. If the stored
-        # value is the old boolean True, we expose [] so the frontend sees
-        # "nothing dismissed" and new VPNs trigger the toast again.
-        "vpn_toast_dismissed": _read_dismissed_list("vpn_toast_dismissed"),
-        **{k: get_config(enricher_db, k, v) for k, v in _UI_SETTINGS_DEFAULTS.items()},
-        # rdns_enabled is intentionally NOT in _UI_SETTINGS_DEFAULTS (UI's
-        # save-everything pattern would silently persist env-overridden values).
-        # Surface the effective value here so /api/config and /api/settings/rdns agree.
-        "rdns_enabled": _resolve_rdns_enabled(enricher_db),
-        "mcp_enabled": get_config(enricher_db, "mcp_enabled", False),
-        "mcp_audit_enabled": get_config(enricher_db, "mcp_audit_enabled", False),
-        "mcp_audit_retention_days": get_config(enricher_db, "mcp_audit_retention_days", 10),
-        "mcp_allowed_origins": get_config(enricher_db, "mcp_allowed_origins", []),
-    }
+    config = _read_settings({
+        "wan_interfaces": ["ppp0"],
+        "interface_labels": {},
+        "setup_complete": False,
+        "config_version": 1,
+        "upgrade_v2_dismissed": False,
+        "wizard_path": None,
+        "vpn_networks": {},
+        "wan_ip_by_iface": {},
+        "vpn_toast_dismissed": [],
+        **_UI_SETTINGS_DEFAULTS,
+        "mcp_enabled": False,
+        "mcp_audit_enabled": False,
+        "mcp_audit_retention_days": 10,
+        "mcp_allowed_origins": [],
+    })
+    # Old boolean dismissals never suppress newly discovered VPNs.
+    if not isinstance(config['vpn_toast_dismissed'], list):
+        config['vpn_toast_dismissed'] = []
+    config['unifi_enabled'] = unifi_api.enabled
+    # Keep the effective environment-aware value out of the UI save payload.
+    config['rdns_enabled'] = _resolve_rdns_enabled(enricher_db)
+    return config
 
 
 @router.get("/api/setup/status")
@@ -1031,7 +1033,7 @@ def get_purge_status():
 @router.get("/api/settings/ui")
 def get_ui_settings():
     """Return current UI display settings."""
-    return {k: get_config(enricher_db, k, v) for k, v in _UI_SETTINGS_DEFAULTS.items()}
+    return _read_settings(_UI_SETTINGS_DEFAULTS)
 
 
 @router.put("/api/settings/ui")

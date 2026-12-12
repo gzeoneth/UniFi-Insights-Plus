@@ -302,6 +302,9 @@ def test_cancelled_metadata_waiter_does_not_cancel_other_loader():
 
 @pytest.mark.parametrize('path,query,heavy', [
     ('/api/logs', 'count_mode=none&pagination=cursor', False),
+    ('/api/logs', 'count_mode=none&pagination=cursor&projection=table', False),
+    ('/api/logs', 'count_mode=none&pagination=cursor&projection=invalid', True),
+    ('/api/logs', 'count_mode=none&pagination=cursor&projection=table&search=rare', True),
     ('/api/logs', 'count_mode=none&pagination=cursor&sort=timestamp&per_page=100&page=1&time_range=24h', False),
     ('/api/logs/123', '', False),
     ('/api/logs/123/other', '', True),

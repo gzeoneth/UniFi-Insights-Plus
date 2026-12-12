@@ -69,3 +69,6 @@ jobs:
 
       - name: Run tests
         run: npx vitest run
+
+      - name: Check production asset delivery
+        run: npm run build && node check-build.mjs

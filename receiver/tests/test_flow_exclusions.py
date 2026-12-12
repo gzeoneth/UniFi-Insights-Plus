@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import sys
+from collections import Counter
 from unittest.mock import MagicMock
 
 import pytest
@@ -59,6 +60,58 @@ def flow_client(monkeypatch):
     ]
     client, module, deps = _load_flows(monkeypatch, connection)
     return client, module, deps, cursor
+
+
+def _reference_sankey(module, rows, dims, requested):
+    """Recompute every candidate from the original rows, including tied ranks."""
+    for size in range(requested, module.MIN_TOP_N - 1, -1):
+        keep = []
+        for i in range(3):
+            totals = Counter()
+            for row in rows:
+                totals[row[i]] += row[3]
+            keep.append(set(sorted(totals, key=totals.get, reverse=True)[:size]))
+        merged = Counter()
+        for row in rows:
+            key = tuple(row[i] if row[i] in keep[i] else 'Other' for i in range(3))
+            merged[key] += row[3]
+        ordered = [(*key, count) for key, count in merged.most_common()]
+        nodes, links = module._build_sankey(ordered, dims)
+        if len(nodes) <= module.MAX_NODES and len(links) <= module.MAX_LINKS:
+            return nodes, links, size
+
+
+@pytest.mark.parametrize('requested', [3, 12, 15, 50])
+def test_dense_graph_preserves_largest_fit_and_tied_layout_in_two_passes(flow_client, requested):
+    _, module, _, _ = flow_client
+    dims = ['direction', 'service_name', 'interface_in']
+    # Include the literal Other so merge collisions and ties are exercised.
+    rows = [(f'dir-{a}', 'Other' if b == 5 else f'service-{b}', f'interface-{c}',
+             1 + (a + c) % 4) for a in range(25) for b in range(24) for c in range(0, 25, 5)]
+
+    tracked = MagicMock()
+    tracked.__iter__.return_value = rows
+    actual = module._bounded_sankey(tracked, dims, requested)
+    assert tracked.__iter__.call_count == 2
+    tracked.scroll.assert_called_once_with(0, mode='absolute')
+    assert actual == _reference_sankey(module, rows, dims, requested)
+    assert sum(row['value'] for row in actual[1]) == 2 * sum(row[3] for row in rows)
+    if requested == 50:
+        assert actual[2] < requested
+
+
+def test_graph_reports_cap_and_fetches_groups_once(flow_client):
+    client, _, _, cursor = flow_client
+    cursor.__iter__.return_value = [(str(a), str(b), str(a), 1)
+                                    for a in range(60) for b in range(60)]
+    response = client.get('/api/flows/graph?top_n=50')
+    assert response.status_code == 200
+    result = response.json()
+    # 14x14 links on each side (13 named values plus Other).
+    assert result['meta'] == {'requested_top_n': 50, 'applied_top_n': 13, 'capped': True}
+    assert len(result['links']) == 392
+    assert cursor.execute.call_count == 1
+    cursor.fetchall.assert_not_called()
 
 
 @pytest.mark.parametrize('path', PATHS)

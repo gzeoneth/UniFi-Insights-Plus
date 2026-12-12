@@ -217,3 +217,12 @@ describe('count-free cursor browsing', () => {
     expect(screen.getByText('No results')).toBeTruthy()
   })
 })
+
+it('retries an exact count with its original frozen page', async () => {
+  fetchLogs.mockResolvedValueOnce(pageResult()).mockRejectedValueOnce(new Error('timeout'))
+    .mockResolvedValueOnce(pageResult('row-a', { total: 12 }))
+  render(<LogStream />); await flush()
+  fireEvent.click(screen.getByRole('button', { name: 'Count matching events' })); await flush()
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' })); await flush()
+  expect(fetchLogs.mock.lastCall[0]).toMatchObject({ count_mode: 'exact', cursor: 'start-token' })
+})

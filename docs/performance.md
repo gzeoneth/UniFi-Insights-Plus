@@ -1,6 +1,6 @@
 # Collection and query performance
 
-Log Stream requests rows without an exact count by default. A filter matching millions of records no longer needs to count all of them before showing its first page. Use **Count matching events** when you need an exact total; counting pauses automatic refresh, and changing filters or refreshing invalidates that total. An unknown total is shown as unknown, not zero.
+Log Stream requests rows without an exact count by default. A filter matching millions of records no longer needs to count all of them before showing its first page. Use **Count events** when you need an exact total. Counting pauses automatic refresh. A retry keeps the original cursor and count request. Changing filters or refreshing starts a new query. An unknown total is shown as unknown, not zero.
 
 Choose 50, 100, 200, 500 or 1,000 rows per page. The default remains 50; larger pages require more transfer and browser rendering work. Changing page size starts a new traversal. API and MCP requests also accept up to 1,000 rows per page.
 
@@ -9,6 +9,18 @@ Timestamp sorting uses a cursor containing the last timestamp and row ID. The ID
 Pausing Log Stream stops its automatic row requests. Hidden tabs also suspend polling and abort obsolete requests. Refreshes run serially, with the next scheduled after the current request finishes. Changing filters cancels or discards obsolete browser responses. The API attempts to cancel an active read after a GET client disconnects and discards the affected database connection. Cancellation is best effort; database statement timeouts remain in place.
 
 API and MCP callers retain exact counts and offset pagination by default. Opt into `count_mode=none` and `pagination=cursor` for timestamp browsing. Use `next_cursor` to advance and `page_cursor` to repeat or count the current page, keeping the original filters. `total`, `pages` and `view_counts` are null when counts are skipped. `timings.query_ms` measures page-query work and the initial cursor boundary lookup; `timings.count_ms` measures the optional count. Neither includes HTTP transit or serialization.
+
+## Console behavior in .15
+
+Log Stream requests `projection=table` on `GET /api/logs`. The default response remains full. Open an event for its complete record and raw message. Use the next and previous controls or the left and right arrows to switch records. Press Escape to close. If retention removes a record before you open it, the detail request can fail while the list is still visible.
+
+The table renders a window of rows with a buffer. Browser Find can only search mounted rows. Use the IP, raw-log or condition filters to search the entire time range. Press Enter to apply a text edit immediately. Custom dates use local time and include the final selected minute.
+
+**System** opens API and collector information. The collection warning opens **Operations → Health** directly. **Rule usage** and **Retention** load on demand. Use **Exclusions** in the header to manage profiles. When the embedding extension signals that its tab is hidden, periodic reads pause until both the frame and browser tab are visible.
+
+The Dashboard displays the oldest response time across its loaded sections. Refresh bypasses stored traffic results. The one-hour chart uses five-minute buckets and the six-hour chart uses fifteen-minute buckets. The combined stats endpoint retains its original resolution. The Security summary uses its own scope regardless of exclusions.
+
+The production build emits gzip variants for larger JavaScript and CSS files. Hashed assets have a one-year immutable cache lifetime. The HTML entry point revalidates on each visit. Run `npm run build && node check-build.mjs` from `ui` to verify the variants and the 135 KiB initial JS and CSS transfer budget. See the [measurements and limitations](fork-validation.md#console-performance-and-usability-372-gzeon15).
 
 ## Optional Dashboard analytics
 
@@ -38,7 +50,7 @@ Flow View has the same advanced include/exclude conditions as Log Stream. For ex
 
 Flow panels serialize changes, defer endpoint aggregation until the matching graph query finishes, and reuse identical results for at most 30 seconds. Manual Refresh bypasses the cache. The cache key includes advanced conditions and view exclusions. A changed filter cannot display data from the previous scope as a current result.
 
-Dashboard tiers, Security and Threat Map serialize their own requests across filter changes and stop starting work while the tab is hidden. Each Dashboard shares one fetch queue across Overview, Charts and Tables, including background refreshes. Initial and changed-filter loads finish Overview before starting Charts, then Tables. An aborted active fetch retains its queue slot until the underlying operation settles; obsolete queued jobs are removed. The API admission limit also bounds expensive reads across panels and clients. Old-scope responses are discarded. Map failures show an error and a Retry button; an unsuccessful new filter cannot leave old-scope points on the map.
+Dashboard tiers, Security and Threat Map serialize their own requests across filter changes and stop starting work while the tab is hidden. Each Dashboard shares one queue for Overview, Charts, Security and Tables, including background refreshes. Cache hits can render immediately. Uncached reads run in display order. An aborted active fetch retains its queue slot until the underlying operation settles. Obsolete queued jobs are removed. The API admission limit also bounds expensive reads across panels and clients. Old-scope responses are discarded. Map failures show an error and a Retry button; an unsuccessful new filter cannot leave old-scope points on the map.
 
 Map and chart dependencies load when their panels are opened. Their loading placeholders no longer import those dependencies into the initial bundle.
 

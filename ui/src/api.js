@@ -12,7 +12,7 @@ function buildQS(params) {
 // Single handler is sufficient — SPA has one App mount point. An array of
 // handlers would add complexity with no benefit for this architecture.
 let onAuthExpired = null
-export function setAuthExpiredHandler(handler) { onAuthExpired = handler }
+export function setAuthExpiredHandler(handler) { onAuthExpired = handler; pendingReads.clear() }
 
 export async function apiFetch(url, options = {}) {
   const resp = await fetch(url, { credentials: 'include', ...options })
@@ -48,8 +48,8 @@ export async function fetchLogs(params = {}, options = {}) {
   return apiFetch(`${BASE}/logs?${buildQS(params)}`, options)
 }
 
-export async function fetchLog(id) {
-  return apiFetch(`${BASE}/logs/${id}`)
+export async function fetchLog(id, options = {}) {
+  return apiFetch(`${BASE}/logs/${id}`, options)
 }
 
 export async function fetchExclusionPreview(params = {}, options = {}) {
@@ -120,8 +120,20 @@ export async function fetchHostDetail(params = {}, options = {}) {
 
 // ── Saved Views API ─────────────────────────────────────────────────────────
 
-export async function fetchSavedViews() {
-  return apiFetch(`${BASE}/views`)
+// Several panels mount at once. Share concurrent metadata requests only.
+// Never reuse a settled response, or a read started before a mutation.
+const pendingReads = new Map()
+function sharedRead(path) {
+  if (pendingReads.has(path)) return pendingReads.get(path)
+  const result = apiFetch(BASE + path, { signal: AbortSignal.timeout(15000) }).finally(() => {
+    if (pendingReads.get(path) === result) pendingReads.delete(path)
+  })
+  pendingReads.set(path, result)
+  return result
+}
+
+export function fetchSavedViews() {
+  return sharedRead('/views')
 }
 
 export async function createSavedView(name, filters) {
@@ -129,11 +141,11 @@ export async function createSavedView(name, filters) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, filters })
-  })
+  }).finally(() => pendingReads.delete('/views'))
 }
 
 export async function deleteSavedView(id) {
-  return apiFetch(`${BASE}/views/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  return apiFetch(`${BASE}/views/${encodeURIComponent(id)}`, { method: 'DELETE' }).finally(() => pendingReads.delete('/views'))
 }
 
 // ── Threat Map API ──────────────────────────────────────────────────────────
@@ -173,8 +185,8 @@ export async function saveSetupConfig(config) {
   })
 }
 
-export async function fetchInterfaces() {
-  return apiFetch(`${BASE}/interfaces`)
+export function fetchInterfaces() {
+  return sharedRead('/interfaces')
 }
 
 // ── UniFi Settings API ───────────────────────────────────────────────────────
@@ -512,6 +524,7 @@ export async function fetchAuthStatus() {
 }
 
 export async function authLogin(username, password) {
+  pendingReads.clear()
   // Bypass apiFetch: login 401 means bad credentials, not an expired session
   const resp = await fetch(`${BASE}/auth/login`, {
     method: 'POST',
@@ -535,10 +548,11 @@ export async function authSetup(username, password) {
 }
 
 export async function authLogout() {
+  pendingReads.clear()
   // Direct fetch (not apiFetch): if the session is already expired, apiFetch
   // would trigger onAuthExpired and throw before the logout completes.
   // Logout should always succeed so the client can clear local state.
-  const resp = await fetch(`${BASE}/auth/logout`, { method: 'POST', credentials: 'include' })
+  const resp = await fetch(`${BASE}/auth/logout`, { method: 'POST', credentials: 'include', signal: AbortSignal.timeout(15000) })
   // 401 means session already expired — treat as successful logout
   if (!resp.ok && resp.status !== 401) {
     const body = await resp.json().catch(() => ({}))

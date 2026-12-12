@@ -20,28 +20,31 @@ const THEME_OPTIONS = [
 
 export default function SettingsUserInterface({ onSaved }) {
   const [settings, setSettings] = useState(null)
-  const [dirty, setDirty] = useState(false)
+  const [original, setOriginal] = useState(null)
+  const [loadError, setLoadError] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  const changes = Object.fromEntries(Object.entries(settings || {}).filter(([key, value]) =>
+    key.startsWith('ui_') && original?.[key] !== value))
+  const dirty = Object.keys(changes).length > 0
   const [saving, setSaving] = useState(false)
   const [status, setStatus] = useState(null)
 
   useEffect(() => {
+    let disposed = false
+    setLoadError(false)
     fetchUiSettings().then(data => {
-      // Seed theme from the active localStorage value so saving non-theme
-      // settings doesn't accidentally overwrite the user's current theme
-      const activeTheme = readPreference('ui_theme', null, value => ['light', 'dark'].includes(value))
-      if (activeTheme && activeTheme !== data.ui_theme) {
-        data.ui_theme = activeTheme
-      }
-      setSettings(data)
-    }).catch(err => {
-      console.error('Failed to load UI settings:', err)
-      setSettings({ ui_country_display: 'flag_name', ui_ip_subline: 'none', ui_theme: 'dark', ui_block_highlight: 'on', ui_block_highlight_threshold: 0, ui_csv_export_unifi_raw_log: 'off' })
-    })
-  }, [])
+      if (disposed) return
+      if (!data?.ui_country_display || !data.ui_theme) throw new Error('Incomplete settings')
+      const ui_theme = readPreference('ui_theme', data.ui_theme, value => ['light', 'dark'].includes(value))
+      const current = { ...data, ui_theme }
+      setOriginal(current)
+      setSettings(current)
+    }).catch(() => { if (!disposed) setLoadError(true) })
+    return () => { disposed = true }
+  }, [attempt])
 
   const update = (key, value) => {
     setSettings(prev => ({ ...prev, [key]: value }))
-    setDirty(true)
     setStatus(null)
   }
 
@@ -49,14 +52,15 @@ export default function SettingsUserInterface({ onSaved }) {
     setSaving(true)
     setStatus(null)
     try {
-      await updateUiSettings(settings)
-      if (settings.ui_theme) {
+      // The same endpoint owns log processing. Only write edited display preferences.
+      await updateUiSettings(changes)
+      if (changes.ui_theme) {
         writeTextPreference('ui_theme', settings.ui_theme)
         document.documentElement.setAttribute('data-theme', settings.ui_theme)
       }
-      setDirty(false)
+      setOriginal(settings)
       setStatus('saved')
-      onSaved?.(settings)
+      onSaved?.(previous => ({ ...previous, ...changes }))
     } catch {
       setStatus('error')
     } finally {
@@ -64,10 +68,16 @@ export default function SettingsUserInterface({ onSaved }) {
     }
   }
 
-  if (!settings) return <div className="text-gray-500 text-sm">Loading...</div>
+  if (loadError) return (
+    <div role="alert" className="flex items-center gap-3 text-sm">
+      Could not load display preferences.
+      <button type="button" className="console-button" onClick={() => setAttempt(n => n + 1)}>Retry</button>
+    </div>
+  )
+  if (!settings) return <div role="status" className="muted text-sm">Loading display preferences…</div>
 
   return (
-    <div className="space-y-8">
+    <fieldset disabled={saving} className="space-y-8">
       <section>
         <h2 className="text-base font-semibold text-gray-300 mb-3 uppercase tracking-wider">User Interface</h2>
         <div className="rounded-lg border border-gray-700 bg-gray-950">
@@ -208,6 +218,6 @@ export default function SettingsUserInterface({ onSaved }) {
           </div>
         </div>
       </section>
-    </div>
+    </fieldset>
   )
 }

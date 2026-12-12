@@ -260,3 +260,40 @@ describe('VPN toast per-interface dismissal', () => {
     expect(dismissVpnToast).not.toHaveBeenCalled()
   })
 })
+
+describe('console navigation and connection errors', () => {
+  it('changes routes, updates the URL and reacts to an extension navigation on an open tab', async () => {
+    render(<App />)
+    await screen.findByTestId('logstream')
+    fireEvent.click(screen.getByRole('button', { name: 'Dashboard' }))
+    expect(window.location.hash).toBe('#dashboard')
+    expect(screen.getByRole('button', { name: 'Dashboard' })).toHaveAttribute('aria-current', 'page')
+    window.history.pushState(null, '', '/#logs?ip=192.0.2.1&dir=dst&range=1h')
+    fireEvent(window, new HashChangeEvent('hashchange'))
+    await screen.findByTestId('logstream')
+    expect(window.location.hash).toBe('#logs')
+  })
+
+  it('shows connection failure without loading protected views when startup fails', async () => {
+    fetchAuthStatus.mockRejectedValueOnce(new Error('offline'))
+    render(<App />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('sign-in check')
+    expect(fetchConfig).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('logstream')).toBeNull()
+  })
+
+  it('hides data until sign-out has been confirmed and offers a retry on failure', async () => {
+    const { authLogout } = await import('../api')
+    fetchAuthStatus.mockResolvedValue({ is_https: true, setup_complete: true, auth_enabled_effective: true })
+    fetchAuthMe.mockResolvedValue({ authenticated: true })
+    authLogout.mockRejectedValueOnce(new Error('offline'))
+    render(<App />)
+    await screen.findByTestId('logstream')
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('session may still be active')
+    expect(screen.queryByTestId('logstream')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry sign-out' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(authLogout).toHaveBeenCalledTimes(2)
+  })
+})

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { fetchAuthStatus, fetchAuthMe, authChangePassword, authSetup, updateSessionTtl, fetchProxyToken } from '../api'
 import CopyButton from './CopyButton'
 
@@ -37,22 +37,26 @@ export default function SettingsSecurity({ onAuthEnabled }) {
   // Proxy trust token
   const [proxyToken, setProxyToken] = useState(null)
 
+  const requestId = useRef(0)
   const reload = useCallback(async function reload() {
+    const request = ++requestId.current
     setLoading(true)
     try {
       const [status, meResp] = await Promise.allSettled([
         fetchAuthStatus(),
         fetchAuthMe(),
       ])
+      if (request !== requestId.current) return
       setProxyToken(null)
-      if (status.status === 'fulfilled') {
+      setMe(meResp.status === 'fulfilled' ? meResp.value : null)
+      if (status.status === 'fulfilled' && typeof status.value?.auth_enabled_effective === 'boolean') {
         setAuthStatus(status.value)
         if (status.value.session_ttl_hours) setSessionTtl(status.value.session_ttl_hours)
         // Load proxy token from admin-only endpoint (post-auth only)
         if (status.value.auth_enabled_effective) {
           try {
             const tokenResp = await fetchProxyToken()
-            setProxyToken(tokenResp.token)
+            if (request === requestId.current) setProxyToken(tokenResp.token)
           } catch (err) {
             // 401/403 expected for non-admin users — only log unexpected errors.
             const errStatus = err?.status
@@ -61,14 +65,18 @@ export default function SettingsSecurity({ onAuthEnabled }) {
             }
           }
         }
+      } else {
+        setAuthStatus(null)
       }
-      if (meResp.status === 'fulfilled') setMe(meResp.value)
     } finally {
-      setLoading(false)
+      if (request === requestId.current) setLoading(false)
     }
   }, [])
 
-  useEffect(() => { reload() }, [reload])
+  useEffect(() => {
+    reload()
+    return () => { requestId.current++ }
+  }, [reload])
 
   async function handleChangePassword(e) {
     e.preventDefault()
@@ -148,7 +156,13 @@ export default function SettingsSecurity({ onAuthEnabled }) {
     </div>
   )
 
-  const authEnabled = authStatus?.auth_enabled_effective
+  if (!authStatus) return (
+    <div role="alert" className="flex items-center gap-3 text-sm">
+      Could not verify authentication status.
+      <button type="button" className="console-button" onClick={reload}>Retry</button>
+    </div>
+  )
+  const authEnabled = authStatus.auth_enabled_effective
 
   return (
     <div className="space-y-8">

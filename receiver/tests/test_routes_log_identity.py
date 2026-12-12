@@ -1,6 +1,8 @@
 """Address-based names for routed logs, historical names, and threat grouping."""
 
+import csv
 import importlib
+import io
 import sys
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
@@ -76,7 +78,60 @@ def test_csv_names_use_ip_lookup_without_changing_export_limits(identity_routes)
     assert 'WHERE ip = f.src_ip' in sql
     assert 'bad_device.ip != f.src_ip' in sql
     assert params[-1] == 20
+    assert deps.get_conn.return_value.cursor.call_args.kwargs['scrollable'] is False
+    assert cur.itersize == 1024
+    cur.fetchall.assert_not_called()
     assert api.get('/api/export?limit=100001').status_code == 422
+
+
+def test_chunked_csv_keeps_quoting_unicode_and_identity_badges(identity_routes, monkeypatch):
+    import csv_export
+    _, logs, _, _ = identity_routes
+    columns = ['src_ip', 'dst_ip', 'raw_log', 'src_device_name', 'dst_device_name',
+               'src_device_vlan', 'dst_device_vlan', 'src_device_network', 'dst_device_network']
+    text = '=Example, "gateway"\n網絡'
+    records = [('192.0.2.15', '198.51.100.8', text, None, 'Client')] * 3
+    monkeypatch.setattr(csv_export, '_CHUNK_CHARS', 50)
+    monkeypatch.setattr(logs, 'annotate_ip', lambda cfg, ip, name:
+                        ('Gateway', 7, 'Example VPN') if ip == '192.0.2.15' else (name, None, None))
+    chunks = list(csv_export._encode(columns, logs._csv_rows(records, columns, {})))
+    assert len(chunks) > 1
+    data = b''.join(chunks).decode('utf-8')
+    assert data.endswith('\r\n')
+    assert list(csv.reader(io.StringIO(data))) == [
+        columns, *([['192.0.2.15', '198.51.100.8', "'" + text, 'Gateway',
+                     'Client', '7', '', 'Example VPN', '']] * 3)]
+
+
+def test_csv_cursor_failure_releases_connection_without_partial_success(identity_routes):
+    api, _, _, deps = identity_routes
+    conn = deps.get_conn.return_value
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.__iter__.side_effect = RuntimeError('synthetic cursor failure')
+    response = api.get('/api/export')
+    assert response.status_code == 500
+    assert 'text/csv' not in response.headers['content-type']
+    conn.rollback.assert_called_once()
+    deps.put_conn.assert_called_once_with(conn)
+
+
+def test_abandoned_export_stops_before_encoding_the_rest(identity_routes, monkeypatch):
+    import csv_export
+    api, _, _, deps = identity_routes
+    conn = deps.get_conn.return_value
+    cursor = conn.cursor.return_value.__enter__.return_value
+    work = MagicMock()
+    work.disconnected.is_set.return_value = True
+    monkeypatch.setattr(csv_export, 'current_work', lambda: work)
+
+    def rows():
+        yield (None,) * 40
+        pytest.fail('abandoned export kept reading')
+
+    cursor.__iter__.return_value = rows()
+    assert api.get('/api/export').status_code == 499
+    conn.rollback.assert_called_once()
+    deps.put_conn.assert_called_once_with(conn)
 
 
 def test_threats_join_and_group_the_scored_remote_endpoint(identity_routes):

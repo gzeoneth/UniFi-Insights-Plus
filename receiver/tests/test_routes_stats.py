@@ -4,6 +4,8 @@ Critical: deps.py creates DB connections at import time.
 We must mock the deps module BEFORE importing api.py.
 """
 
+import csv
+import io
 import sys
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
@@ -85,6 +87,36 @@ def _mock_cursor_results(mock_deps, results_sequence):
     return mock_conn, mock_cursor
 
 
+def test_ip_pairs_csv_quotes_text_and_releases_lease_before_download(client, monkeypatch):
+    from fastapi.responses import StreamingResponse
+
+    test_client, deps, _ = client
+    conn, cursor = _mock_cursor_results(deps, [])
+    cursor.description = [('source_ip',), ('service',), ('allow_count',)]
+    cursor.__iter__.return_value = [('192.0.2.8', '=Example, "網絡"', i) for i in range(10000)]
+    chunks = []
+
+    async def inspect_download(self, send):
+        deps.put_conn.assert_called_once_with(conn)
+        conn.commit.assert_called_once_with()
+
+        async def track_send(message):
+            if message.get('body'):
+                chunks.append(len(message['body']))
+            await send(message)
+
+        await original(self, track_send)
+
+    original = StreamingResponse.stream_response
+    monkeypatch.setattr(StreamingResponse, 'stream_response', inspect_download)
+    response = test_client.get('/api/stats/ip-pairs/csv')
+    assert response.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(response.content.decode('utf-8'))))
+    assert len(rows) == 10000 and rows[-1]['allow_count'] == '9999'
+    assert rows[0]['service'] == "'=Example, \"網絡\""
+    assert 1 < len(chunks) <= 4
+
+
 class TestStatsOverview:
     def test_overview_returns_expected_keys(self, client):
         test_client, mock_deps, _ = client
@@ -130,6 +162,17 @@ class TestStatsOverview:
 
 
 class TestStatsCharts:
+    @pytest.mark.parametrize('period,bucket', [('1h', '5m'), ('6h', '15m'), ('24h', 'hour'),
+                                               ('7d', 'day'), ('90d', 'week'), ('365d', 'month')])
+    def test_chart_resolution(self, client, period, bucket):
+        test_client, mock_deps, _ = client
+        _, cursor = _mock_cursor_results(mock_deps, [[]])
+        response = test_client.get('/api/stats/charts', params={'time_range': period})
+        assert response.status_code == 200
+        assert response.json()['bucket'] == bucket
+        assert cursor.execute.call_count == 1
+        assert ('date_bin(' in cursor.execute.call_args.args[0]) == bucket.endswith('m')
+
     def test_charts_returns_expected_keys(self, client):
         test_client, mock_deps, _ = client
 

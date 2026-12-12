@@ -7,35 +7,45 @@ export function countryName(code) {
   try { return _regionNames.of(code.toUpperCase()) || code } catch { return code }
 }
 
+// Import only the rectangular flags. Resolve asset URLs up front, but let
+// the browser fetch just the SVGs present in the visible rows.
+const flagUrls = import.meta.glob('/node_modules/flag-icons/flags/4x3/*.svg', {
+  eager: true, query: '?url&no-inline', import: 'default',
+})
+
 export function FlagIcon({ code, size = 14 }) {
   if (!code) return null
-  return React.createElement('span', {
-    className: `fi fi-${code.toLowerCase()}`,
-    style: { fontSize: `${size}px`, lineHeight: 1 },
-    title: countryName(code),
+  const src = flagUrls[`/node_modules/flag-icons/flags/4x3/${code.toLowerCase()}.svg`]
+  if (!src) return null
+  return React.createElement('img', {
+    src, alt: code.toUpperCase(), title: countryName(code), loading: 'lazy',
+    className: 'fi inline-block align-middle shrink-0', width: Math.round(size * 4 / 3), height: size,
   })
 }
+
+const eventTime = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+const shortDate = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' })
+const eventDate = new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short' })
 
 export function formatTime(ts) {
   if (!ts) return '—'
   const d = new Date(ts)
   if (isNaN(d.getTime())) return '—'
-  return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  return eventTime.format(d)
 }
 
 export function formatDateShort(ts) {
   if (!ts) return '—'
   const d = new Date(ts)
   if (isNaN(d.getTime())) return '—'
-  return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+  return shortDate.format(d)
 }
 
 export function formatDateTime(ts) {
   if (!ts) return '—'
   const d = new Date(ts)
   if (isNaN(d.getTime())) return '—'
-  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }) + ' ' +
-    d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  return eventDate.format(d) + ' ' + eventTime.format(d)
 }
 
 export function formatNumber(n) {

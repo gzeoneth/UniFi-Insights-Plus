@@ -108,6 +108,21 @@ def test_series_matches_both_queries_including_unknown_and_null_actions(pg_dashb
     assert actions == list(expected_actions.values())
 
 
+@pytest.mark.parametrize('bucket,minutes', [('5m', 5), ('15m', 15)])
+def test_short_charts_align_to_fixed_boundaries_and_respect_cutoff(pg_dashboard, bucket, minutes):
+    start = datetime(2026, 1, 3, 12, tzinfo=timezone.utc)
+    with pg_dashboard.cursor() as cur:
+        cur.executemany("""INSERT INTO logs(timestamp,log_type,rule_action)
+            VALUES (%s,'firewall','allow')""",
+            [(start + timedelta(seconds=seconds),)
+             for seconds in (0, 45, 60 * minutes - 1, 60 * minutes)])
+    scope = ('timestamp >= %s', [start + timedelta(seconds=1)])
+    totals, actions = series_result(fetch(pg_dashboard, *series_query(bucket, scope)))
+    assert totals == [{'period': start.isoformat(), 'count': 2},
+                      {'period': (start + timedelta(minutes=minutes)).isoformat(), 'count': 1}]
+    assert [row['allow'] for row in actions] == [2, 1]
+
+
 @pytest.mark.parametrize('excluded', [False, True])
 def test_zone_preaggregation_preserves_masks_nulls_and_exclusions(pg_dashboard, excluded):
     conn = pg_dashboard

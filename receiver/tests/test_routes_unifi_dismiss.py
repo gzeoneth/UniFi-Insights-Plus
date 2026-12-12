@@ -29,6 +29,8 @@ def client(monkeypatch):
     mock_db = MagicMock()
     # In-memory config store for realistic get/set behavior
     _config_store = {}
+    cursor = mock_deps.enricher_db.get_conn.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchall.side_effect = lambda: list(_config_store.items())
 
     def _get_config(_db, key, default=None):
         return _config_store.get(key, default)

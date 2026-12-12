@@ -24,6 +24,7 @@ describe('Flow drilldown and export scope', () => {
       render(<TopIPPairs filters={filters} zoneFilter={{ interface_in: 'br20', interface_out: 'br30' }} />)
       fireEvent.click(await screen.findByText('443/TCP'))
       expect(fetchIPPairs.mock.lastCall[0]).toMatchObject({ ...filters, interface_in: 'br20', interface_out: 'br30' })
+      expect(received.mock.lastCall[0].detail).not.toHaveProperty('service')
       expect(received.mock.lastCall[0].detail).toMatchObject({ ...filters, src_ip: pair.src_ip, dst_ip: pair.dst_ip, dst_port: 443, protocol: 'TCP', interface_in: 'br20', interface_out: 'br30' })
     } finally { window.removeEventListener('drillToLogs', received) }
   })
@@ -40,4 +41,10 @@ describe('Flow drilldown and export scope', () => {
     expect(Object.fromEntries(url.searchParams)).toEqual({ ...filters, src_ip: '192.0.2.10', interface_in: 'br20', interface_out: 'br30' })
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:example')
   })
+})
+
+it('includes redirect and other actions in pair results', async () => {
+  fetchIPPairs.mockResolvedValue({ pairs: [{ ...pair, total_count: 9, allow_count: 2 }] })
+  render(<TopIPPairs filters={filters} />)
+  expect(await screen.findByTitle('Other actions')).toHaveTextContent('3')
 })

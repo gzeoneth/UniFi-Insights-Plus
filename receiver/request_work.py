@@ -298,13 +298,14 @@ def _bounded_log_read(request):
     if path != '/api/logs':
         return False
     params = request.query_params
-    allowed = {'count_mode', 'pagination', 'sort', 'order', 'per_page', 'page',
+    allowed = {'count_mode', 'pagination', 'sort', 'order', 'per_page', 'page', 'projection',
                'time_range', 'time_from', 'time_to'}
     # Only the unfiltered first cursor page is independent of matching-event
     # counts. Arbitrary cursor boundaries or filters can still scan many rows.
     if (set(params) - allowed or len(params.multi_items()) != len(params)
             or params.get('count_mode') != 'none'
             or params.get('pagination') != 'cursor'
+            or params.get('projection', 'full') not in ('full', 'table')
             or params.get('sort', 'timestamp') != 'timestamp'
             or params.get('order', 'desc').lower() not in ('asc', 'desc')
             or params.get('page', '1') != '1'):

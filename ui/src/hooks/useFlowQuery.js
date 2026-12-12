@@ -9,15 +9,17 @@ export const FLOW_CACHE_MS = 30_000
 export default function useFlowQuery(prefix, params, fetcher, refreshKey = 0, ready = true) {
   const completedRefresh = useRef(0)
   const query = useSerializedPoll({
-    params: { query: params, refreshKey }, enabled: false, ready,
+    params: { query: params, refreshKey }, enabled: false, ready, cancelObsolete: true,
     fetcher: async (request, options) => {
       const discriminator = JSON.stringify(request.query)
       const force = request.refreshKey !== completedRefresh.current
       const cached = !force && readCache(prefix, discriminator, FLOW_CACHE_MS)
       if (cached) return cached
       const data = await fetcher(request.query, options)
-      writeCache(prefix, discriminator, data)
-      completedRefresh.current = request.refreshKey
+      if (!options.signal.aborted) {
+        writeCache(prefix, discriminator, data)
+        completedRefresh.current = request.refreshKey
+      }
       return data
     },
   })

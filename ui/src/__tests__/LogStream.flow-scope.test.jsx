@@ -64,3 +64,8 @@ describe('Flow to Log Stream scope', () => {
     await screen.findByText('Invalid field filter: expected at most 24 rules')
   })
 })
+
+it('keeps the dashboard address rankings across event types and flow pairs scoped to firewall', () => {
+  expect(flowDrillScope({ src_ip: '192.0.2.10', log_type: null }).log_type).toBeNull()
+  expect(flowDrillScope({ src_ip: '192.0.2.10' }).log_type).toBe('firewall')
+})

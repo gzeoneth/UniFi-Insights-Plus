@@ -37,6 +37,10 @@ def client(monkeypatch):
     mock_deps.get_conn = MagicMock()
     mock_deps.put_conn = MagicMock()
     mock_deps.enricher_db = MagicMock()
+    cursor = mock_deps.enricher_db.get_conn.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    # Return even unrelated rows to exercise the response allowlist as well
+    # as checking the exact SQL key list below.
+    cursor.fetchall.side_effect = lambda: list(store.items())
     mock_deps.unifi_api = MagicMock()
     mock_deps.unifi_api.enabled = False
     mock_deps.signal_receiver = MagicMock()
@@ -60,6 +64,46 @@ def client(monkeypatch):
     app = FastAPI()
     app.include_router(setup_module.router)
     return TestClient(app), mock_deps, store
+
+
+@pytest.mark.parametrize('path', ['/api/config', '/api/settings/ui'])
+def test_settings_snapshot_is_narrow_fresh_and_read_only(client, path, monkeypatch):
+    monkeypatch.setenv('RDNS_ENABLED', 'false')
+    api, deps, store = client
+    store.update(ui_theme='light', wifi_processing_enabled=False,
+                 ui_block_highlight_threshold=0, vpn_toast_dismissed=['tun-example'],
+                 rdns_enabled=True, unifi_enabled=True, unifi_username='unrelated',
+                 unifi_password='unrelated', unknown_setting='unrelated')
+    original = dict(store)
+    ui_keys = {'ui_country_display', 'ui_ip_subline', 'ui_theme', 'ui_block_highlight',
+               'ui_block_highlight_threshold', 'ui_csv_export_unifi_raw_log',
+               'wifi_processing_enabled', 'system_processing_enabled'}
+    config_keys = {'wan_interfaces', 'interface_labels', 'setup_complete', 'config_version',
+                   'upgrade_v2_dismissed', 'wizard_path', 'vpn_networks', 'wan_ip_by_iface',
+                   'vpn_toast_dismissed', 'mcp_enabled', 'mcp_audit_enabled',
+                   'mcp_audit_retention_days', 'mcp_allowed_origins'}
+    keys = ui_keys | config_keys if path == '/api/config' else ui_keys
+    body = api.get(path).json()
+    assert body['ui_theme'] == 'light' and body['wifi_processing_enabled'] is False
+    assert body['ui_block_highlight_threshold'] == 0
+    assert body['system_processing_enabled'] is True
+    if path == '/api/config':
+        assert body.pop('unifi_enabled') is False
+        assert body.pop('rdns_enabled') is False
+        assert body['vpn_toast_dismissed'] == ['tun-example']
+        assert body['mcp_audit_retention_days'] == 10
+    assert set(body) == keys
+    db = deps.enricher_db
+    db.get_conn.assert_called_once_with()
+    cursor = db.get_conn.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.execute.assert_called_once()
+    sql, params = cursor.execute.call_args.args
+    assert sql == "SELECT key, value FROM system_config WHERE key = ANY(%s)"
+    assert len(params) == 1 and set(params[0]) == keys
+    assert store == original
+    deps.signal_receiver.assert_not_called()
+    store['ui_theme'] = 'dark'
+    assert api.get(path).json()['ui_theme'] == 'dark'
 
 
 # ── PUT /api/settings/rdns ───────────────────────────────────────────────────

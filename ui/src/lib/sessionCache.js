@@ -15,12 +15,17 @@ export function cacheKey(prefix, discriminator) {
 }
 
 export function readCache(prefix, discriminator, maxAgeMs = CACHE_TTL_MS) {
+  return readCacheEntry(prefix, discriminator, maxAgeMs)?.data ?? null
+}
+
+export function readCacheEntry(prefix, discriminator, maxAgeMs = CACHE_TTL_MS) {
   try {
     const raw = sessionStorage.getItem(cacheKey(prefix, discriminator))
     if (!raw) return null
     const { fetchedAt, data } = JSON.parse(raw)
-    if (Date.now() - fetchedAt >= maxAgeMs) return null
-    return data
+    const age = Date.now() - fetchedAt
+    if (!Number.isFinite(fetchedAt) || age < 0 || age >= maxAgeMs) return null
+    return { fetchedAt, data }
   } catch (e) { console.warn('Cache read failed:', e); return null }
 }
 
@@ -28,4 +33,9 @@ export function writeCache(prefix, discriminator, data) {
   try {
     sessionStorage.setItem(cacheKey(prefix, discriminator), JSON.stringify({ fetchedAt: Date.now(), data }))
   } catch (e) { console.warn('Cache write failed:', e) }
+}
+
+export function removeCache(prefix, discriminator) {
+  try { sessionStorage.removeItem(cacheKey(prefix, discriminator)) }
+  catch (e) { console.warn('Cache removal failed:', e) }
 }

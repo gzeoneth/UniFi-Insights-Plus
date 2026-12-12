@@ -1,34 +1,49 @@
 """Log CRUD, export, and service endpoints."""
 
-import csv
-import io
 import logging
-from time import perf_counter
 from datetime import datetime
-from typing import Optional
+from functools import lru_cache
+from time import perf_counter
+from typing import Literal, Optional
+from uuid import uuid4
 
 from fastapi import APIRouter, Query, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from psycopg2.extensions import cursor as TupleCursor
 from psycopg2.extras import RealDictCursor
 
+from csv_export import csv_download
 from db import get_config, get_wan_ips_from_config
 from deps import get_conn, put_conn, enricher_db, ttl_cache
 from ip_identity import load_identity_config, annotate_record, annotate_ip
 from query_helpers import (build_log_query, validate_time_params,
                           device_name_client_lateral, device_name_device_lateral,
-                          device_name_coalesce, sanitize_csv_cell)
+                          device_name_coalesce)
 from log_pagination import (filter_fingerprint, new_window, encode_cursor, decode_cursor,
                             next_cursor as make_next_cursor)
 from services import get_service_description
 from parsers import cef_reported_context
 from field_filters import append_exclusions, compile_exclusions, query_view_counts
-
+from request_work import phase, RequestGone
 
 
 logger = logging.getLogger('api.logs')
 
 router = APIRouter()
+
+# Only these fields plus resolved device names and identity badges are needed
+# to render the table. Detail-only fields (including raw_log) remain available
+# from GET /api/logs/{id}, exports and the default full page response.
+_TABLE_COLUMNS = (
+    'id', 'timestamp', 'log_type', 'direction', 'src_ip', 'src_port',
+    'dst_ip', 'dst_port', 'protocol', 'service_name', 'rule_name', 'rule_desc',
+    'rule_action', 'interface_in', 'interface_out', 'hostname', 'dns_query',
+    'dhcp_event', 'wifi_event', 'geo_country', 'asn_name', 'abuse_hostnames',
+    'threat_score', 'threat_categories', 'remote_ip', 'rdns', 'event_source',
+    'ips_signature_id', 'ips_signature', 'ips_severity', 'ips_risk',
+)
+_TABLE_SELECT = ', '.join('page.' + col for col in _TABLE_COLUMNS)
 
 
 def _source_device_name_select(row_alias, client_alias='c1', device_alias='d1'):
@@ -83,6 +98,7 @@ def get_logs(
     count_mode: str = "exact",
     pagination: str = "offset",
     cursor: Optional[str] = None,
+    projection: Literal['full', 'table'] = 'full',
 ):
     if count_mode not in ('exact', 'none') or pagination not in ('offset', 'cursor'):
         raise HTTPException(400, detail='Use count_mode exact/none and pagination offset/cursor')
@@ -122,10 +138,11 @@ def get_logs(
     sort_col = sort if sort in allowed_sorts else 'timestamp'
     sort_dir = 'ASC' if order.lower() == 'asc' else 'DESC'
     offset = (page - 1) * per_page if pagination == 'offset' else 0
+    table = projection == 'table'
     view_counts = total = count_ms = None
     conn = get_conn()
     try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        with phase('query'), conn.cursor(cursor_factory=RealDictCursor) as cur:
             started = perf_counter()
             if state is not None:
                 if state['max_id'] is None:
@@ -145,6 +162,9 @@ def get_logs(
                 where += f' AND (timestamp, id) {comparator} (%s::timestamptz, %s)'
                 params += state['after']
 
+        # Tuple decoding avoids a RealDictRow allocation and a Python callback
+        # per cell on refresh. Keep full results on their existing API path.
+        with phase('query'), conn.cursor(cursor_factory=TupleCursor if table else RealDictCursor) as cur:
             started = perf_counter()
             # Bound joins to one page. The id tiebreaker makes timestamp ties
             # deterministic in both directions, including legacy offset mode.
@@ -153,7 +173,7 @@ def get_logs(
                         SELECT * FROM logs WHERE {where}
                         ORDER BY {sort_col} {sort_dir}, id {sort_dir} LIMIT %s OFFSET %s
                     )
-                    SELECT page.*,
+                    SELECT {_TABLE_SELECT if table else 'page.*'},
                         {_source_device_name_select('page')},
                         {device_name_coalesce('c2', 'd2', 'dst_device_name', 'page.dst_device_name')}
                     FROM page
@@ -164,32 +184,48 @@ def get_logs(
                     ORDER BY page.{sort_col} {sort_dir}, page.id {sort_dir}""",
                 params + [per_page + 1, offset]
             )
-            rows = cur.fetchall()
+            if table:
+                columns = [col[0] for col in cur.description]
+                rows = [dict(zip(columns, row, strict=True)) for row in cur]
+            else:
+                rows = cur.fetchall()
             query_ms = setup_ms + (perf_counter() - started) * 1000
-
-        has_more = len(rows) > per_page
-        rows = rows[:per_page]
-        following = make_next_cursor(state, rows[-1]) if state is not None and has_more else None
-        logs = [_serialize_log(row) for row in rows]
-        _annotate_logs(logs)
-        conn.commit()
-        return {
-            'data': logs, 'total': total, 'view_counts': view_counts,
-            'page': page, 'per_page': per_page,
-            'pages': (total + per_page - 1) // per_page if total is not None else None,
-            'has_more': has_more, 'pagination': pagination,
-            'page_cursor': encode_cursor(state) if state is not None else None,
-            'next_cursor': following,
-            'window': {'time_from': state['from'], 'time_to': state['to']} if state is not None else None,
-            'timings': {'query_ms': round(query_ms, 3),
-                        'count_ms': round(count_ms, 3) if count_ms is not None else None},
-        }
+        with phase('commit'):
+            conn.commit()
     except Exception as e:
         conn.rollback()
         logger.exception("Error fetching logs")
         raise HTTPException(status_code=500, detail="Internal server error") from e
     finally:
         put_conn(conn)
+
+    # Return the read connection before resolving labels or encoding the page.
+    has_more = len(rows) > per_page
+    logs = rows[:per_page]
+    following = make_next_cursor(state, logs[-1]) if state is not None and has_more else None
+    if table:
+        if logs:
+            cfg = load_identity_config(enricher_db)
+            for row in logs:
+                row['timestamp'] = row['timestamp'].isoformat()
+                annotate_record(cfg, row)
+    else:
+        logs = [_serialize_log(row) for row in logs]
+        _annotate_logs(logs)
+    result = {
+        'data': logs, 'total': total, 'view_counts': view_counts,
+        'page': page, 'per_page': per_page,
+        'pages': (total + per_page - 1) // per_page if total is not None else None,
+        'has_more': has_more, 'pagination': pagination,
+        'page_cursor': encode_cursor(state) if state is not None else None,
+        'next_cursor': following,
+        'window': {'time_from': state['from'], 'time_to': state['to']} if state is not None else None,
+        'timings': {'query_ms': round(query_ms, 3),
+                    'count_ms': round(count_ms, 3) if count_ms is not None else None},
+    }
+    # Table columns are JSON-native once timestamp has been converted. Encode
+    # them here in the worker instead of traversing every cell on the event loop.
+    return JSONResponse(result) if table else result
 
 
 # ── Aggregation ──────────────────────────────────────────────────────────────
@@ -583,6 +619,33 @@ def get_logs_batch(payload: LogBatchRequest):
         put_conn(conn)
 
 
+_CSV_FETCH_ROWS = 1024
+
+
+def _csv_rows(rows, columns, cfg):
+    """Resolve device and network labels against one export snapshot."""
+    @lru_cache(maxsize=512)
+    def resolve(ip, name):
+        return annotate_ip(cfg, str(ip or ''), name)
+
+    endpoints = [
+        tuple(columns.index(f'{side}_{name}') for name in ('ip', 'device_name', 'device_vlan', 'device_network'))
+        for side in ('src', 'dst')
+    ]
+    for record in rows:
+        # The four VLAN and network fields are derived locally.
+        row = [*record, None, None, None, None]
+        for ip_idx, name_idx, vlan_idx, net_idx in endpoints:
+            name, vlan, vpn_badge = resolve(row[ip_idx], row[name_idx])
+            if name:
+                row[name_idx] = name
+            if vlan is not None:
+                row[vlan_idx] = vlan
+            if vpn_badge and name == 'Gateway':
+                row[net_idx] = vpn_badge
+        yield row
+
+
 @router.get("/api/export")
 def export_csv_endpoint(
     log_type: Optional[str] = Query(None),
@@ -642,9 +705,13 @@ def export_csv_endpoint(
         'src_device_network', 'dst_device_network',
     ]
 
+    # Bound the driver buffer even for large raw-log exports.
+    cfg = load_identity_config(enricher_db)
     conn = get_conn()
     try:
-        with conn.cursor() as cur:
+        with conn.cursor(name='export_' + uuid4().hex, cursor_factory=TupleCursor,
+                         scrollable=False) as cur:
+            cur.itersize = _CSV_FETCH_ROWS
             cur.execute(
                 f"""WITH filtered AS (
                         SELECT * FROM logs WHERE {where}
@@ -661,48 +728,14 @@ def export_csv_endpoint(
                     ORDER BY f.timestamp DESC""",
                 params + [limit]
             )
-            rows = cur.fetchall()
-
-        # Annotate gateway/WAN IPs and VPN badges in CSV rows
-        cfg = load_identity_config(enricher_db)
-        src_ip_idx = export_columns.index('src_ip')
-        dst_ip_idx = export_columns.index('dst_ip')
-        src_name_idx = len(export_columns)      # first appended column
-        dst_name_idx = len(export_columns) + 1
-
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(csv_columns)
-        for row in rows:
-            # append vlan + network columns (4 total)
-            row = list(row) + [None, None, None, None]
-            src_vlan_idx = src_name_idx + 2
-            dst_vlan_idx = src_name_idx + 3
-            src_net_idx = src_name_idx + 4
-            dst_net_idx = src_name_idx + 5
-            for ip_idx, name_idx, vlan_idx, net_idx in [
-                (src_ip_idx, src_name_idx, src_vlan_idx, src_net_idx),
-                (dst_ip_idx, dst_name_idx, dst_vlan_idx, dst_net_idx),
-            ]:
-                ip_str = str(row[ip_idx] or '').split('/')[0]
-                name, vlan, vpn_badge = annotate_ip(cfg, ip_str, row[name_idx])
-                if name:
-                    row[name_idx] = name
-                if vlan is not None:
-                    row[vlan_idx] = vlan
-                if vpn_badge and name == 'Gateway':
-                    row[net_idx] = vpn_badge
-            writer.writerow([sanitize_csv_cell(str(v)) if v is not None else '' for v in row])
-
-        output.seek(0)
-        conn.commit()
-        return StreamingResponse(
-            iter([output.getvalue()]),
-            media_type="text/csv",
-            headers={
-                "Content-Disposition": f"attachment; filename=unifi_logs_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-            }
-        )
+            filename = f"unifi_logs_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            response = csv_download(filename, csv_columns, _csv_rows(cur, csv_columns, cfg))
+        with phase('commit'):
+            conn.commit()
+        return response
+    except RequestGone as e:
+        conn.rollback()
+        raise HTTPException(status_code=499, detail="Client disconnected") from e
     except Exception as e:
         conn.rollback()
         logger.exception("Error exporting CSV")

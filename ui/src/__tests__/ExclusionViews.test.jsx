@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import ExclusionProfiles, { EXCLUSION_DEFAULT_KEY, ExclusionProfileProvider } from '../components/ExclusionProfiles'
+import ExclusionProfiles, { ProfileNotice, EXCLUSION_DEFAULT_KEY, ExclusionProfileProvider } from '../components/ExclusionProfiles'
 import FlowView from '../components/FlowView'
 import LogStream from '../components/LogStream'
 import { createSavedView, fetchIPPairs, fetchLogs, fetchSavedViews } from '../api'
@@ -31,6 +31,11 @@ const groups = [{ conditions: [{ field: 'hostname_exact', operator: 'include', v
 const serialized = JSON.stringify(groups)
 const profile = { id: 7, name: 'Routine events', filters: { view_type: 'exclusions', exclude_groups: groups } }
 
+function openExclusions() {
+  const trigger = screen.getByRole('button', { name: 'View exclusions' })
+  if (trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger)
+}
+
 beforeEach(() => {
   vi.clearAllMocks(); localStorage.clear(); sessionStorage.clear()
   localStorage.setItem(EXCLUSION_DEFAULT_KEY, '7')
@@ -40,7 +45,7 @@ beforeEach(() => {
 
 describe('exclusions across views', () => {
   it('loads built-in log scopes without inherited drill filters or creating saved views', async () => {
-    render(<ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><LogStream drillFilters={{ src_ip: '192.0.2.10', dst_ip: '198.51.100.20', dst_port: 443, time_range: '7d' }} /></ExclusionProfileProvider>)
+    render(<ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><ProfileNotice activeTab="logs" /><LogStream drillFilters={{ src_ip: '192.0.2.10', dst_ip: '198.51.100.20', dst_port: 443, time_range: '7d' }} /></ExclusionProfileProvider>)
     await waitFor(() => expect(screen.getByTestId('rows')).toHaveTextContent('filtered'))
     const select = screen.getByLabelText('Log view')
     expect(select.querySelector('optgroup[label="Built-in"]')).toBeTruthy()
@@ -65,10 +70,11 @@ describe('exclusions across views', () => {
   })
 
   it.each(['all', 'ips', 'unparsed-cef'])('bypasses the profile for %s and uses the same scope for counts and export', async preset => {
-    render(<ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><LogStream /></ExclusionProfileProvider>)
+    render(<ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><ProfileNotice activeTab="logs" /><LogStream /></ExclusionProfileProvider>)
     await waitFor(() => expect(screen.getByTestId('rows')).toHaveTextContent('filtered'))
     fireEvent.change(screen.getByLabelText('Log view'), { target: { value: `builtin:${preset}` } })
     await waitFor(() => expect(screen.getByTestId('rows')).toHaveTextContent('all'))
+    openExclusions()
     expect(screen.getByLabelText('Show all (ignore profile)')).toBeChecked()
     expect(screen.getByLabelText('View event counts')).toHaveTextContent('0 hidden by profile')
     expect(localStorage.getItem(EXCLUSION_DEFAULT_KEY)).toBe('7')
@@ -112,15 +118,17 @@ describe('exclusions across views', () => {
     expect(JSON.parse(screen.getByTestId('host-filters').textContent).exclude_groups).toBe(serialized)
     fireEvent.click(screen.getByRole('button', { name: 'Zone Matrix' }))
     await waitFor(() => expect(JSON.parse(screen.getByTestId('zone-filters').textContent).exclude_groups).toBe(serialized))
+    openExclusions()
     fireEvent.click(screen.getByLabelText('Show all (ignore profile)'))
     for (const id of ['pair-filters', 'host-filters', 'zone-filters']) expect(JSON.parse(screen.getByTestId(id).textContent).exclude_groups).toBeNull()
   })
 
   it('uses the same profile for Log Stream results, counts and CSV, then refetches when bypassed', async () => {
-    render(<ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><LogStream /></ExclusionProfileProvider>)
+    render(<ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><ProfileNotice activeTab="logs" /><LogStream /></ExclusionProfileProvider>)
     await waitFor(() => expect(screen.getByTestId('rows')).toHaveTextContent('filtered'))
     expect(screen.getByLabelText('View event counts')).toHaveTextContent('2 hidden by profile')
     expect(new URL(screen.getByRole('link', { name: /Export CSV/ }).href).searchParams.get('exclude_groups')).toBe(serialized)
+    openExclusions()
     fireEvent.click(screen.getByLabelText('Show all (ignore profile)'))
     await waitFor(() => expect(screen.getByTestId('rows')).toHaveTextContent('all'))
     expect(screen.getByLabelText('View event counts')).toHaveTextContent('0 hidden by profile')
@@ -132,7 +140,7 @@ describe('exclusions across views', () => {
       if (params.exclude_groups) throw new Error('unavailable')
       return { data: [{ id: 'unfiltered-old-row' }], total: 1, page: 1, pages: 1 }
     })
-    render(<ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><LogStream /></ExclusionProfileProvider>)
+    render(<ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><ProfileNotice activeTab="logs" /><LogStream /></ExclusionProfileProvider>)
     await screen.findByText('Could not load events for the current filters. Refresh to try again.')
     expect(screen.getByTestId('rows')).not.toHaveTextContent('unfiltered-old-row')
   })

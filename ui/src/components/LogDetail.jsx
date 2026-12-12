@@ -209,6 +209,17 @@ export default function LogDetail({ log, hiddenColumns = new Set() }) {
     )
   }
 
+  if (displayLog.dns_query) {
+    sections.push(
+      <div key="dns_query" className="col-span-full">
+        <span className="text-gray-400 text-xs">DNS query</span>
+        <div className="text-sm mt-0.5">{displayLog.dns_query}
+          <CopyButton text={displayLog.dns_query} color={TEAL} />
+        </div>
+      </div>
+    )
+  }
+
   // rDNS (prominent)
   if (displayLog.rdns) {
     sections.push(
@@ -313,6 +324,17 @@ export default function LogDetail({ log, hiddenColumns = new Set() }) {
               <span className="text-gray-300">Action:</span> {actionDisplay}
               <span className="text-gray-500 mx-2">·</span>
               <span className="text-gray-300">Priority:</span> {parsed.priority}
+            </div>
+          </div>
+        )
+      }
+
+      if (displayLog.rule_name && displayLog.event_source !== 'unifi_ips') {
+        sections.push(
+          <div key="recorded_rule">
+            <span className="text-gray-400 text-xs">Recorded rule</span>
+            <div className="text-sm mt-0.5">{displayLog.rule_name}
+              <CopyButton text={displayLog.rule_name} color={TEAL} />
             </div>
           </div>
         )
@@ -531,14 +553,14 @@ export default function LogDetail({ log, hiddenColumns = new Set() }) {
   const showEnrichButton = showAbuse && canShowEnrichButton && !enrichedData
 
   return (
-    <div className="bg-gray-950/80 px-4 py-3 max-h-[60vh] sm:max-h-none overflow-y-auto">
+    <div className="log-detail">
       {sections.length > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mb-3">
           {sections}
         </div>
       )}
       {(abuseDetails.length > 0 || showEnrichButton) && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 mb-3 pt-2 border-t border-gray-800/50">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mb-3 pt-2 border-t border-gray-800/50">
           {abuseDetails}
           {showEnrichButton && (
             <div key="enrich_btn">
@@ -565,7 +587,10 @@ export default function LogDetail({ log, hiddenColumns = new Set() }) {
       )}
       {/* Raw log */}
       <div>
-        <span className="text-gray-400 text-[12px] uppercase tracking-wider">Raw Log</span>
+        <div className="flex items-center gap-1">
+          <span className="text-gray-400 text-xs">Raw log</span>
+          {displayLog.raw_log && <CopyButton text={displayLog.raw_log} color={TEAL} />}
+        </div>
         <pre className="text-[12px] text-gray-100 mt-1 whitespace-pre-wrap break-all leading-relaxed bg-gray-950 rounded p-2 border border-gray-800">
           {displayLog.raw_log}
         </pre>
@@ -573,7 +598,7 @@ export default function LogDetail({ log, hiddenColumns = new Set() }) {
       {/* Log ID */}
       {displayLog.id != null && (
         <div className="flex items-center justify-end gap-1 mt-2">
-          <span className="text-gray-500 text-[11px] font-mono font-bold">LOG ID: {displayLog.id}</span>
+          <span className="text-gray-500 text-[11px] font-mono font-bold">Log ID {displayLog.id}</span>
           <CopyButton text={String(displayLog.id)} color={TEAL} />
         </div>
       )}

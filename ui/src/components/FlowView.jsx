@@ -1,7 +1,8 @@
 import { useExclusionProfile } from './ExclusionProfiles'
 import { useState, useCallback, useEffect, useRef, lazy, Suspense } from 'react'
 import useTimeRange from '../hooks/useTimeRange'
-import { ACTION_STYLES, DIRECTION_ICONS, DIRECTION_COLORS } from '../utils'
+import { RefreshCw } from 'lucide-react'
+import './traffic.css'
 import { fetchSavedViews, createSavedView, deleteSavedView } from '../api'
 import SankeyChart from './SankeyChart'
 import TopIPPairs from './TopIPPairs'
@@ -238,15 +239,25 @@ export default function FlowView({ maxFilterDays }) {
   ].filter(Boolean).length
 
   return (
-    <div className="flex flex-col h-full overflow-hidden pt-2.5 px-4 pb-4 space-y-4">
+    <div className="flow-page">
+      <div className="flow-title">
+        <h1 className="text-xl font-semibold tracking-tight">Flow view</h1>
+        <nav className="segment-control" aria-label="Flow visualization">
+          {SUB_TABS.map(tab => <button key={tab.key} aria-pressed={activePanel === tab.key}
+            onClick={() => setActivePanel(tab.key)}>{tab.label}</button>)}
+        </nav>
+        <button className="console-button" aria-label="Refresh data" onClick={refresh} title="Refresh data">
+          <RefreshCw size={15} /><span className="hidden md:inline">Refresh</span>
+        </button>
+      </div>
       {excludeGroups && <p className="text-xs text-gray-400">Charts, host details and CSV exports exclude profile matches. Security is independent.</p>}
       {/* Filters (toggle + content wrapper to avoid space-y margin on desktop) */}
-      <div>
+      <div className="flow-options">
         {/* Mobile filter toggle */}
         <button
           type="button"
           onClick={() => setFiltersExpanded(v => !v)}
-          className="lg:hidden flex items-center gap-2 px-3 py-1.5 rounded text-xs font-medium border border-gray-600 text-gray-300 hover:bg-gray-700 transition-colors w-full justify-between"
+          className="lg:hidden flex items-center justify-between w-full text-sm font-medium"
           aria-expanded={filtersExpanded}
           aria-controls="flow-filters-panel"
         >
@@ -257,18 +268,14 @@ export default function FlowView({ maxFilterDays }) {
         </button>
 
         {/* Filters — always visible on desktop, collapsible on mobile */}
-        <div id="flow-filters-panel" className={`${filtersExpanded ? 'flex' : 'hidden'} lg:flex items-center gap-2 lg:gap-4 flex-wrap mt-4 lg:mt-0`}>
+        <div id="flow-filters-panel" className={`${filtersExpanded ? 'flex' : 'hidden'} lg:flex items-center gap-2 lg:gap-3 flex-wrap mt-3 lg:mt-0`}>
         {/* Action toggles */}
         <div className="flex items-center gap-1.5">
           {ACTIONS.map(action => (
             <button
               key={action}
               onClick={() => toggleAction(action)}
-              className={`px-2 py-[3px] rounded text-xs font-medium uppercase border transition-all ${
-                activeActions.includes(action)
-                  ? ACTION_STYLES[action]
-                  : 'border-transparent text-gray-500 hover:text-gray-400'
-              }`}
+              className="traffic-filter capitalize" aria-pressed={activeActions.includes(action)}
             >
               {action}
             </button>
@@ -283,13 +290,9 @@ export default function FlowView({ maxFilterDays }) {
             <button
               key={dir}
               onClick={() => toggleDirection(dir)}
-              className={`px-2 py-1 rounded text-xs font-medium uppercase transition-all ${
-                activeDirections.includes(dir)
-                  ? 'bg-black text-white border border-gray-600'
-                  : 'text-gray-500 hover:text-gray-400 border border-transparent'
-              }`}
+              className="traffic-filter capitalize" aria-pressed={activeDirections.includes(dir)}
             >
-              <span className={activeDirections.includes(dir) ? DIRECTION_COLORS[dir] : ''}>{DIRECTION_ICONS[dir]}</span> {dir === 'inter_vlan' ? 'vlan' : dir}
+              {dir === 'inter_vlan' ? 'VLAN' : ['nat', 'vpn'].includes(dir) ? dir.toUpperCase() : dir}
             </button>
           ))}
         </div>
@@ -302,11 +305,7 @@ export default function FlowView({ maxFilterDays }) {
             <button
               key={tr}
               onClick={() => { setTimeRange(tr); setTimeFrom(null); setTimeTo(null) }}
-              className={`px-2 py-1 rounded text-xs font-medium transition-all ${
-                !isCustomTime && timeRange === tr
-                  ? 'bg-black text-white border border-gray-600'
-                  : 'text-gray-400 hover:text-gray-300 border border-transparent'
-              }`}
+              className="traffic-filter" aria-pressed={!isCustomTime && timeRange === tr}
             >
               {tr}
             </button>
@@ -365,18 +364,10 @@ export default function FlowView({ maxFilterDays }) {
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={refresh}
-          className="ml-auto shrink-0 px-2.5 py-1 rounded text-xs font-medium text-gray-400 hover:text-gray-200 transition-colors"
-          title="Refresh data"
-        >
-          ↻ Refresh
-        </button>
         </div>
       </div>
 
-      <details className="shrink-0 max-h-[45vh] overflow-y-auto" open={advancedExpanded}
+      <details className="flow-conditions shrink-0 max-h-[45vh] overflow-y-auto" open={advancedExpanded}
         onToggle={event => setAdvancedExpanded(event.currentTarget.open)}>
         <summary className="cursor-pointer text-xs text-gray-300">Include / exclude hosts and traffic{filterRules.length ? ` (${filterRules.length})` : ''}</summary>
         <div className="mt-2">
@@ -386,27 +377,9 @@ export default function FlowView({ maxFilterDays }) {
         </div>
       </details>
 
-      {/* Sub-tabs */}
-      <div className="flex items-center gap-1">
-        {SUB_TABS.map(tab => (
-          <button
-            key={tab.key}
-            onClick={() => setActivePanel(tab.key)}
-            className={`px-3 py-1.5 rounded text-xs font-medium transition-all ${
-              activePanel === tab.key
-                ? 'bg-black text-white border border-gray-600'
-                : 'text-gray-500 hover:text-gray-300 border border-transparent'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Main content — side by side: chart 65%, IP pairs 35% */}
-      <div className="flex flex-col sm:flex-row gap-4 min-h-0 flex-1">
+      <div className="flow-grid">
         {/* Left: active panel (60%) */}
-        <div className="w-full flex-1 min-h-0 sm:flex-[3_1_0%] sm:h-auto min-w-0 overflow-hidden">
+        <div className="flow-panel">
           {activePanel === 'sankey' && (
             <SankeyChart
               filters={filters}
@@ -444,7 +417,7 @@ export default function FlowView({ maxFilterDays }) {
         </div>
 
         {/* Right: Top IP Pairs (40%) + slide-out host panel */}
-        <div className="w-full flex-1 min-h-0 sm:flex-[2_1_0%] sm:h-auto min-w-0 overflow-hidden flex flex-col relative">
+        <div className="flow-panel flex flex-col relative">
           <TopIPPairs
             filters={filters}
             refreshKey={refreshKey}

@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import useDashboardTier from '../../hooks/useDashboardTier'
-import { CACHE_TTL_MS, writeCache } from '../../lib/sessionCache'
+import { CACHE_TTL_MS, readCache, writeCache } from '../../lib/sessionCache'
 
 const flush = async () => { await act(async () => { await Promise.resolve() }) }
 const advance = async ms => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
@@ -87,6 +87,45 @@ describe('dashboard tier scheduling', () => {
     await flush()
     expect(fetcher).toHaveBeenCalledTimes(2)
     expect(result.current.data.total).toBe(9)
+    expect(result.current.status).toBe('loaded')
+  })
+})
+
+describe('dashboard cache age and refresh controls', () => {
+  it('refreshes at the original expiry even after revisiting a cached view', async () => {
+    const savedAt = Date.now()
+    writeCache('dashboard', 'overview:24h:', { total: 40 })
+    await advance(CACHE_TTL_MS - 1500)
+    const fetcher = vi.fn().mockResolvedValue({ total: 43 })
+    const { result, rerender } = renderHook(() => useDashboardTier('overview', '24h', null, fetcher))
+    await flush()
+    expect(result.current.fetchedAt).toBe(savedAt)
+    const spy = vi.spyOn(Storage.prototype, 'getItem')
+    rerender()
+    rerender()
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
+    await advance(1499)
+    expect(fetcher).not.toHaveBeenCalled()
+    await advance(1)
+    expect(result.current.data.total).toBe(43)
+    await advance(CACHE_TTL_MS - 1)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    await advance(1)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
+  it('bypasses even a fresh cache on request and preserves stale data on failure', async () => {
+    writeCache('dashboard', 'overview:24h:', { total: 40 })
+    const fetcher = vi.fn().mockRejectedValueOnce(new Error('failed')).mockResolvedValue({ total: 50 })
+    const { result } = renderHook(() => useDashboardTier('overview', '24h', null, fetcher))
+    await flush()
+    await act(async () => result.current.refresh())
+    expect(result.current.status).toBe('stale')
+    expect(readCache('dashboard', 'overview:24h:')).toBeNull()
+    expect(result.current.data.total).toBe(40)
+    await act(async () => result.current.refresh())
+    expect(result.current.data.total).toBe(50)
     expect(result.current.status).toBe('loaded')
   })
 })

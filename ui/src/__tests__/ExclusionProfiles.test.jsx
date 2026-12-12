@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import ExclusionProfiles, { EXCLUSION_DEFAULT_KEY, EXCLUSION_SELECTION_KEY, ExclusionCounts, ExclusionProfileProvider, ruleExclusionGroup, useExclusionProfile, validExclusionGroups } from '../components/ExclusionProfiles'
+import ExclusionProfiles, { ProfileNotice, EXCLUSION_DEFAULT_KEY, EXCLUSION_SELECTION_KEY, ExclusionCounts, ExclusionProfileProvider, ruleExclusionGroup, useExclusionProfile, validExclusionGroups } from '../components/ExclusionProfiles'
 import RuleUsage from '../components/RuleUsage'
 import SecuritySummary from '../components/SecuritySummary'
 import { apiFetch, createSavedView, deleteSavedView, fetchExclusionPreview, fetchSavedViews, fetchSecuritySummary } from '../api'
@@ -17,7 +17,12 @@ function Probe() {
   return <><output data-testid="applied-groups">{excludeGroups || 'none'}</output><button onClick={() => openDraft(row, { time_range: '7d', rule_name: 'Example' })}>Seed rule draft</button></>
 }
 function Harness({ children }) {
-  return <ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><Probe />{children}</ExclusionProfileProvider>
+  return <ExclusionProfileProvider><ExclusionProfiles activeTab="logs" /><ProfileNotice activeTab="logs" /><Probe />{children}</ExclusionProfileProvider>
+}
+
+function openExclusions() {
+  const trigger = screen.getByRole('button', { name: 'View exclusions' })
+  if (trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger)
 }
 
 beforeEach(() => {
@@ -36,12 +41,16 @@ describe('exclusion profiles', () => {
     await screen.findByLabelText('View event counts')
     fireEvent.click(screen.getByRole('button', { name: 'Apply previewed profile' }))
     expect(JSON.parse(localStorage.getItem(EXCLUSION_SELECTION_KEY)).groups).toEqual(groups)
+    openExclusions()
     fireEvent.click(screen.getByLabelText('Show all (ignore profile)'))
     first.unmount(); sessionStorage.clear()
     render(<Harness />)
+    openExclusions()
     await screen.findByRole('option', { name: 'Routine events' })
+    openExclusions()
     expect(screen.getByLabelText('Show all (ignore profile)')).toBeChecked()
     expect(screen.getByTestId('applied-groups')).toHaveTextContent('none')
+    openExclusions()
     fireEvent.click(screen.getByLabelText('Show all (ignore profile)'))
     expect(screen.getByTestId('applied-groups')).toHaveTextContent(JSON.stringify(groups))
   })
@@ -60,6 +69,7 @@ describe('exclusion profiles', () => {
   it('does not apply malformed stored exclusion conditions', async () => {
     localStorage.setItem(EXCLUSION_SELECTION_KEY, JSON.stringify({ name: 'Bad profile', groups: [null] }))
     render(<Harness />)
+    openExclusions()
     await screen.findByRole('option', { name: 'Routine events' })
     expect(screen.getByTestId('applied-groups')).toHaveTextContent('none')
   })
@@ -68,6 +78,7 @@ describe('exclusion profiles', () => {
     localStorage.setItem(EXCLUSION_SELECTION_KEY, JSON.stringify({ id: '7', groups: [null] }))
     render(<Harness />)
     expect(screen.getByTestId('applied-groups')).toHaveTextContent('none')
+    openExclusions()
     await screen.findByRole('option', { name: 'Routine events' })
     expect(screen.getByTestId('applied-groups')).toHaveTextContent('none')
   })
@@ -83,6 +94,7 @@ describe('exclusion profiles', () => {
   })
   it('requires preview before applying an exact scoped rule and invalidates it after edits', async () => {
     render(<Harness />)
+    openExclusions()
     await screen.findByRole('option', { name: 'Routine events' })
     expect(screen.queryByRole('option', { name: 'Other log view' })).toBeNull()
     fireEvent.click(screen.getByText('Seed rule draft'))
@@ -129,13 +141,16 @@ describe('exclusion profiles', () => {
   it('loads a browser default, bypasses reversibly, and keeps Security independent', async () => {
     localStorage.setItem(EXCLUSION_DEFAULT_KEY, '7')
     render(<Harness><RuleUsage /><SecuritySummary /></Harness>)
+    openExclusions()
     await screen.findByRole('option', { name: 'Routine events — default in this browser' })
     await waitFor(() => expect(screen.getByTestId('applied-groups')).toHaveTextContent(JSON.stringify(groups)))
     await waitFor(() => expect(apiFetch.mock.calls.some(([url]) => new URL(url, 'https://example.test').searchParams.get('exclude_groups') === JSON.stringify(groups))).toBe(true))
     expect(fetchSecuritySummary.mock.calls.every(([params]) => !('exclude_groups' in params))).toBe(true)
+    openExclusions()
     fireEvent.click(screen.getByLabelText('Show all (ignore profile)'))
     expect(screen.getByTestId('applied-groups')).toHaveTextContent('none')
     await waitFor(() => expect(new URL(apiFetch.mock.lastCall[0], 'https://example.test').searchParams.has('exclude_groups')).toBe(false))
+    openExclusions()
     fireEvent.click(screen.getByLabelText('Show all (ignore profile)'))
     expect(screen.getByTestId('applied-groups')).toHaveTextContent(JSON.stringify(groups))
     await waitFor(() => expect(new URL(apiFetch.mock.lastCall[0], 'https://example.test').searchParams.get('exclude_groups')).toBe(JSON.stringify(groups)))
@@ -144,6 +159,7 @@ describe('exclusion profiles', () => {
 
   it('loads a saved profile into a draft, applies only after preview, and stores only its ID as default', async () => {
     render(<Harness />)
+    openExclusions()
     await screen.findByRole('option', { name: 'Routine events' })
     fireEvent.change(screen.getByLabelText('Exclusion profile'), { target: { value: '7' } })
     fireEvent.click(screen.getByRole('button', { name: 'Load and preview' }))
@@ -153,10 +169,13 @@ describe('exclusion profiles', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Apply previewed profile' }))
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(screen.getByTestId('applied-groups')).toHaveTextContent(JSON.stringify(groups))
+    openExclusions()
     fireEvent.click(screen.getByRole('button', { name: 'Make default in this browser' }))
     expect(localStorage.getItem(EXCLUSION_DEFAULT_KEY)).toBe('7')
     expect(createSavedView).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Delete profile' }))
+    expect(deleteSavedView).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm delete' }))
     await waitFor(() => expect(screen.getByTestId('applied-groups')).toHaveTextContent('none'))
     expect(deleteSavedView).toHaveBeenCalledWith('7')
     expect(localStorage.getItem(EXCLUSION_DEFAULT_KEY)).toBeNull()
@@ -185,14 +204,18 @@ describe('exclusion profiles', () => {
     fetchSavedViews.mockResolvedValue({ views: [profile, secondProfile] })
     deleteSavedView.mockImplementationOnce(() => new Promise(resolve => { finishDelete = resolve }))
     render(<Harness />)
+    openExclusions()
     await screen.findByRole('option', { name: 'Second profile' })
     fireEvent.change(screen.getByLabelText('Exclusion profile'), { target: { value: '7' } })
     fireEvent.click(screen.getByRole('button', { name: 'Delete profile' }))
+    expect(deleteSavedView).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm delete' }))
     fireEvent.change(screen.getByLabelText('Exclusion profile'), { target: { value: '9' } })
     fireEvent.click(screen.getByRole('button', { name: 'Load and preview' }))
     fireEvent.click(screen.getByRole('button', { name: 'Preview matches' }))
     await screen.findByLabelText('View event counts')
     fireEvent.click(screen.getByRole('button', { name: 'Apply previewed profile' }))
+    openExclusions()
     fireEvent.click(screen.getByRole('button', { name: 'Make default in this browser' }))
     await act(async () => finishDelete({ success: true }))
     expect(screen.getByTestId('applied-groups')).toHaveTextContent('SECOND-RULE')
