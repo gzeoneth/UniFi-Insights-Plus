@@ -23,7 +23,7 @@ _LIGHT_MCP_TOOLS = frozenset(('get_health', 'get_log', 'get_unifi_status',
 _TIMING_NAMES = ('auth', 'token', 'session', 'audit', 'admission', 'pool_wait',
                  'db_setup', 'analytics_setup', 'query', 'stats_overview',
                  'stats_dimensions', 'stats_addresses', 'stats_threats',
-                 'stats_charts', 'commit', 'db_hold', 'handler')
+                 'stats_charts', 'stats_validation', 'commit', 'db_hold', 'handler')
 _PROTECTED_PHASES = frozenset(('auth', 'token', 'session', 'audit', 'commit'))
 
 

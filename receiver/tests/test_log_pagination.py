@@ -62,15 +62,14 @@ def test_table_projection_keeps_identity_ips_and_cursor_without_detail_fields(lo
     api, logs, deps = logs_api
     cur = deps.get_conn.return_value.cursor.return_value.__enter__.return_value
     stamp = datetime.now(timezone.utc)
-    columns = (*logs._TABLE_COLUMNS, 'src_device_name', 'dst_device_name')
+    columns = (*logs._TABLE_COLUMNS, 'src_device_name', 'dst_device_name', '_cursor_max_id')
     cur.description = [(name,) for name in columns]
     values = dict(timestamp=stamp, src_ip='192.0.2.8', src_device_name='Example client',
                   hostname='example-gateway', event_source='unifi_ips', ips_signature_id='20',
                   rule_name='Example', ips_signature='Example signal', threat_score=59,
                   threat_categories=['Example category'], abuse_hostnames='example.test')
-    cur.__iter__.return_value = [tuple({**values, 'id': i}.get(key) for key in columns)
+    cur.__iter__.return_value = [tuple({**values, 'id': i, '_cursor_max_id': 3}.get(key) for key in columns)
                                  for i in (3, 2)]
-    cur.fetchone.return_value = {'max_id': 3}
 
     def annotate(cfg, row):
         deps.put_conn.assert_called_once_with(deps.get_conn.return_value)
@@ -93,6 +92,8 @@ def test_table_projection_keeps_identity_ips_and_cursor_without_detail_fields(lo
             assert item[key] == value
     sql = cur.execute.call_args.args[0]
     assert 'page.*' not in sql
+    assert cur.execute.call_count == 1 and 'MAX(id)' in sql
+    assert '_cursor_max_id' not in item
     for field in ('raw_log', 'abuse_last_reported', 'created_at', 'ingest_id', 'geo_lat'):
         assert field not in item and f'page.{field}' not in sql
 
@@ -326,3 +327,151 @@ def test_basic_ip_postgres_truth_table(pg_api, value, expected):
     response = api.get('/api/logs', params={'ip': value, 'order': 'asc'})
     assert response.status_code == 200, response.text
     assert [row['id'] for row in response.json()['data']] == expected
+
+
+@pytest.mark.parametrize('count_mode', ['none', 'exact'])
+def test_empty_cursor_still_freezes_global_horizon(pg_api, count_mode):
+    api, _, conn = pg_api
+    params = {'pagination': 'cursor', 'count_mode': count_mode, 'log_type': 'dns'}
+    empty = api.get('/api/logs', params=params).json()
+    assert empty['data'] == [] and empty['page_cursor'] and not empty['has_more']
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO logs(timestamp,log_type) VALUES (now() - interval '1 minute', 'wifi')")
+    conn.commit()
+    unrelated = api.get('/api/logs', params=params).json()
+    assert unrelated['page_cursor'] != empty['page_cursor'] and unrelated['data'] == []
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO logs(timestamp,log_type) VALUES (now() - interval '1 minute', 'dns')")
+    conn.commit()
+    for previous in (empty, unrelated):
+        repeated = api.get('/api/logs', params={
+            **params, 'cursor': previous['page_cursor'], 'count_mode': 'exact',
+        }).json()
+        assert repeated['data'] == [] and repeated['total'] == 0
+        assert repeated['view_counts'] == {'total': 0, 'visible': 0, 'hidden': 0}
+    fresh = api.get('/api/logs', params=params).json()
+    assert [row['id'] for row in fresh['data']] == [2]
+    assert '_cursor_max_id' not in fresh['data'][0]
+
+
+def test_page_resolves_latest_inventory_once_without_changing_event_multiplicity(pg_api):
+    api, _, conn = pg_api
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO unifi_clients(mac,ip,device_name,hostname,last_seen) VALUES
+            ('expired','192.0.2.1','No timestamp',NULL,NULL),
+            ('old','192.0.2.1','Old name',NULL,now() - interval '2 hours'),
+            ('active','192.0.2.1',NULL,'current.example.test',now()),
+            ('router','192.0.2.3','Transit',NULL,now());
+            INSERT INTO unifi_devices(mac,ip,device_name,model,updated_at) VALUES
+            ('infra','192.0.2.1','Device',NULL,now()),
+            ('before','2001:db8::1','Old switch',NULL,now() - interval '1 hour'),
+            ('after','2001:db8::1',NULL,'Latest switch',now());
+            INSERT INTO logs(timestamp,src_ip,dst_ip,mac_address,src_device_name,dst_device_name) VALUES
+            (now(),'192.0.2.1','2001:db8::1','router','Transit',NULL),
+            (now(),'192.0.2.1','2001:db8::1',NULL,NULL,'Stored destination'),
+            (now(),'2001:db8::1','192.0.2.1',NULL,NULL,NULL),
+            (now(),'198.51.100.3',NULL,'router','Transit',NULL),
+            (now(),NULL,NULL,NULL,'Stored source',NULL)""")
+    conn.commit()
+    params = {'pagination': 'cursor', 'count_mode': 'none', 'order': 'asc'}
+    first = api.get('/api/logs', params=params).json()
+    assert [(r['id'], r['src_device_name'], r['dst_device_name']) for r in first['data']] == [
+        (1, 'current.example.test', 'Latest switch'),
+        (2, 'current.example.test', 'Stored destination'),
+        (3, 'Latest switch', 'current.example.test'),
+        (4, None, None), (5, 'Stored source', None),
+    ]
+    with conn.cursor() as cur:
+        cur.execute("UPDATE unifi_clients SET hostname='changed.example.test' WHERE mac='active'")
+    conn.commit()
+    same = api.get('/api/logs', params={**params, 'cursor': first['page_cursor']}).json()
+    assert same['data'][0]['src_device_name'] == 'changed.example.test'
+
+
+def test_exact_cursor_count_and_page_share_frozen_horizon(logs_api):
+    api, _, deps = logs_api
+    cur = deps.get_conn.return_value.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = {'total': 3, 'max_id': 41}
+    cur.fetchall.return_value = []
+    result = api.get('/api/logs', params={'pagination': 'cursor'}).json()
+    assert result['view_counts'] == {'total': 3, 'visible': 3, 'hidden': 0}
+    count, page = cur.execute.call_args_list
+    assert 'MAX(id)' in count.args[0] and 'id <=' not in count.args[0]
+    assert 'id <= %s' in page.args[0] and page.args[1][-3] == 41
+
+
+def test_profile_count_uses_complete_projection_or_exact_raw_fallback(pg_api, monkeypatch):
+    import dashboard_source
+    api, logs, conn = pg_api
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO logs(timestamp,log_type,rule_action,raw_log,event_source) VALUES
+            (now(),'firewall','allow','ordinary',NULL),
+            (now(),'firewall','allow','CEF:0|Threat example',NULL),
+            (now(),'firewall','allow','parsed','unifi_ips'),
+            (now(),'firewall','block','ordinary',NULL),
+            (now(),'wifi',NULL,NULL,NULL);
+            CREATE TEMP TABLE dashboard_events AS
+                SELECT id,timestamp,log_type,rule_action,
+                       event_source IS NOT DISTINCT FROM 'unifi_ips' AS security_ips,
+                       COALESCE(raw_log LIKE 'CEF:%',false) AS security_cef FROM logs""")
+    conn.commit()
+    state = dict(healthy=True, schema_version=1, complete=True)
+    monkeypatch.setenv('DASHBOARD_ANALYTICS_ENABLED', 'true')
+    monkeypatch.setattr(dashboard_source, 'snapshot_state', lambda cur: state)
+    count = MagicMock(wraps=logs.query_view_counts)
+    monkeypatch.setattr(logs, 'query_view_counts', count)
+    profile = json.dumps([{'conditions': [
+        {'field': 'rule_action', 'operator': 'include', 'value': 'allow'}]}])
+    params = {'pagination': 'cursor', 'log_type': 'firewall', 'exclude_groups': profile}
+    first = api.get('/api/logs', params=params).json()
+    assert count.call_args.kwargs['source'] == 'dashboard_events'
+    assert first['view_counts'] == {'total': 4, 'hidden': 1, 'visible': 3}
+    assert [r['id'] for r in first['data']] == [4, 3, 2]
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO logs(timestamp,log_type,rule_action)
+                         VALUES (now() - interval '1 minute','firewall','block');
+            INSERT INTO dashboard_events
+                SELECT id,timestamp,log_type,rule_action,false,false FROM logs WHERE id=6""")
+    conn.commit()
+    same = api.get('/api/logs', params={**params, 'cursor': first['page_cursor']}).json()
+    assert same['view_counts'] == first['view_counts'] and same['data'] == first['data']
+    assert count.call_args.kwargs['source'] == 'dashboard_events'
+    state.update(complete=False, coverage_from=datetime.now(timezone.utc))
+    raw = api.get('/api/logs', params=params).json()
+    assert count.call_args.kwargs['source'] == 'logs'
+    assert raw['view_counts'] == {'total': 5, 'hidden': 1, 'visible': 4}
+    state.update(complete=True)
+    for extra in ({'search': 'ordinary'}, {'filter_rules': json.dumps([
+            {'field': 'src_device', 'operator': 'missing'}])},
+            {'exclude_groups': json.dumps([{'conditions': [
+                {'field': 'search', 'operator': 'include', 'value': 'ordinary'}]}])}):
+        response = api.get('/api/logs', params={**params, **extra})
+        assert response.status_code == 200, response.text
+        assert count.call_args.kwargs['source'] == 'logs'
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_inventory_recency_ties_match_page_and_single_lookup(pg_api, reverse):
+    api, logs, conn = pg_api
+    names = [('Zulu', None), ('Beta', None), (None, 'Alpha')]
+    if reverse:
+        names.reverse()
+    with conn.cursor() as cur:
+        cur.executemany("""INSERT INTO unifi_clients(ip,last_seen,device_name,hostname)
+            VALUES ('192.0.2.1',now(),%s,%s)""", names)
+        cur.executemany("""INSERT INTO unifi_devices(ip,updated_at,device_name,model)
+            VALUES ('192.0.2.2',NULL,%s,%s)""", names)
+        cur.execute("""INSERT INTO logs(timestamp,src_ip,dst_ip)
+            VALUES (now(),'192.0.2.1','192.0.2.2')""")
+        cur.execute(f"""SELECT {logs._source_device_name_select('l')},
+                               {logs.device_name_coalesce('c2', 'd2')}
+            FROM logs l
+            {logs.device_name_client_lateral('l.src_ip', 'c1')}
+            {logs.device_name_client_lateral('l.dst_ip', 'c2')}
+            {logs.device_name_device_lateral('l.src_ip', 'd1')}
+            {logs.device_name_device_lateral('l.dst_ip', 'd2')}""")
+        expected = cur.fetchone()
+    conn.commit()
+    assert expected == ('Beta', 'Beta')
+    row = api.get('/api/logs?count_mode=none&pagination=cursor').json()['data'][0]
+    assert (row['src_device_name'], row['dst_device_name']) == expected

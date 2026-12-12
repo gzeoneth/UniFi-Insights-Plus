@@ -235,22 +235,35 @@ def append_exclusions(where, params, value, *, security_predicates=None):
     return f'({where}) AND ' + ' AND '.join(conditions), list(params) + extra_params
 
 
-def query_view_counts(cursor, base_where, base_params, value):
-    """Count visible/hidden events in the base-filter scope, before pagination.
+def query_view_counts(cursor, base_where, base_params, value, *, source='logs', capture_max=False):
+    """Count the base scope before pagination, splitting visibility in one scan.
 
-    One aggregate scan produces both counts when a profile is active. Callers
-    must pass a query without profile exclusions as the base.
+    A caller using dashboard_events must establish coverage in this snapshot
+    and restrict the base scope to columns in that projection. The cursor
+    horizon always comes from the raw logs, including events outside the scope.
     """
-    conditions, params = compile_exclusions(value)
+    from dashboard_queries import dashboard_relation
+
+    source = dashboard_relation(source)
+    security = None
+    if source == 'dashboard_events':
+        from dashboard_source import PROJECTED_SECURITY
+        security = PROJECTED_SECURITY
+    conditions, params = compile_exclusions(value, security_predicates=security)
+    metrics = ['COUNT(*) AS total']
     if conditions:
-        cursor.execute(
-            f"SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE {' AND '.join(conditions)}) AS visible "
-            f"FROM logs WHERE {base_where}",
-            params + list(base_params),
-        )
-        row = cursor.fetchone()
-        total, visible = int(row['total']), int(row['visible'])
-    else:
-        cursor.execute(f'SELECT COUNT(*) AS total FROM logs WHERE {base_where}', base_params)
-        total = visible = int(cursor.fetchone()['total'])
-    return {'total': total, 'visible': visible, 'hidden': total - visible}
+        metrics.append(f"COUNT(*) FILTER (WHERE {' AND '.join(conditions)}) AS visible")
+    if capture_max:
+        # All rows in this statement's snapshot already satisfy id <= MAX(id).
+        # A separate boundary query followed by that condition can turn an
+        # index-only time count into a full heap scan.
+        metrics.append('(SELECT COALESCE(MAX(id), 0) FROM logs) AS max_id')
+    cursor.execute(f"SELECT {', '.join(metrics)} FROM {source} WHERE {base_where}",
+                   params + list(base_params))
+    row = cursor.fetchone()
+    total = int(row['total'])
+    visible = int(row['visible']) if conditions else total
+    result = {'total': total, 'visible': visible, 'hidden': total - visible}
+    if capture_max:
+        result['max_id'] = row['max_id']
+    return result

@@ -33,7 +33,8 @@ def _load_flows(monkeypatch, connection):
     monkeypatch.delitem(sys.modules, 'routes.flows', raising=False)
     module = importlib.import_module('routes.flows')
     monkeypatch.setattr(module, 'get_config', lambda *args, **kwargs: None)
-    monkeypatch.setattr(module, '_lookup_ip_info', lambda *args: ({}, {}, {}))
+    if isinstance(connection, MagicMock):
+        monkeypatch.setattr(module, '_lookup_ip_info', lambda *args: ({}, {}, {}))
     monkeypatch.setattr(module, 'load_identity_config', lambda *args: {})
     monkeypatch.setattr(module, 'annotate_ip', lambda cfg, ip, name: (name, None, None))
     app = FastAPI()
@@ -54,7 +55,7 @@ def flow_client(monkeypatch):
     cursor.fetchone.side_effect = [
         {'total_events': 0, 'allow_count': 0, 'block_count': 0,
          'unique_peers': 0, 'first_seen': None, 'last_seen': None,
-         'asn_name': None, 'rdns': None},
+         'asn_name': None, 'rdns': None, 'peers_out': None, 'peers_in': None},
         None,
         None,
     ]
@@ -118,7 +119,10 @@ def test_graph_reports_cap_and_fetches_groups_once(flow_client):
 def test_flow_requests_forward_filters_and_exclusions(flow_client, monkeypatch, path):
     client, module, deps, cursor = flow_client
     builder = MagicMock(return_value=('protocol = %s', ['tcp']))
-    monkeypatch.setattr(module, 'build_log_query', builder)
+    if path.endswith('host-detail'):
+        monkeypatch.setattr(module, 'build_log_query', builder)
+    else:
+        monkeypatch.setattr('flow_queries.build_log_query', builder)
     encoded_groups, encoded_filters = json.dumps(EXCLUSIONS), json.dumps(FILTERS)
     response = client.get(path, params={
         **BOUNDS, 'ip': '192.0.2.10',
@@ -297,3 +301,100 @@ def test_zone_pair_count_preserves_null_and_host_address_semantics(pg_flows):
     assert response.status_code == 200
     assert response.json()['cells'][0]['unique_pairs'] == 2
     assert response.json()['cells'][0]['total'] == 6
+
+
+def test_graph_groups_host_addresses_before_text_formatting(pg_flows):
+    conn = pg_flows.synthetic_connection
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM logs")
+        cur.executemany("""INSERT INTO logs
+            (timestamp,log_type,src_ip,dst_ip,dst_port,protocol,service_name)
+            VALUES ('2026-01-02T12:00:00Z','firewall',%s,%s,%s,%s,%s)""", [
+            ('192.0.2.1/24', '2001:db8::2/64', None, 'TCP', None),
+            ('192.0.2.1/32', '2001:db8::2/128', None, 'tcp', 'Unknown'),
+            ('192.0.2.1', '2001:db8::2', 443, 'tcp', 'HTTPS'),
+        ])
+    conn.commit()
+    for dimensions, labels in [
+        ('src_ip,dst_port,dst_ip', {'192.0.2.1': 3, 'Unknown': 2, '443': 1, '2001:db8::2': 3}),
+        ('protocol,service_name,src_ip', {'tcp': 3, 'Unknown': 2, 'HTTPS': 1, '192.0.2.1': 3}),
+    ]:
+        response = pg_flows.get('/api/flows/graph', params={**BOUNDS, 'dimensions': dimensions})
+        assert response.status_code == 200
+        assert {v['label']: v['value'] for v in response.json()['nodes']} == labels
+
+
+def test_host_peer_summary_handles_masks_nulls_self_and_no_events(pg_flows):
+    conn = pg_flows.synthetic_connection
+    host = '192.0.2.1'
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM logs")
+        cur.executemany("""INSERT INTO logs
+            (timestamp,log_type,src_ip,dst_ip,rule_action,asn_name,rdns)
+            VALUES ('2026-01-02T12:00:00Z','firewall',%s,%s,%s,%s,%s)""", [
+            (host, '2001:db8::2/64', 'allow', 'A', 'a.example.test'),
+            (host, '2001:db8::2', 'block', 'B', 'b.example.test'),
+            ('2001:db8::2', host, 'allow', 'C', None),
+            (host, host, 'block', 'D', None),
+            (host, None, None, None, None),
+            (None, host, 'allow', None, None),
+        ])
+    conn.commit()
+    response = pg_flows.get('/api/flows/host-detail', params={**BOUNDS, 'ip': host})
+    assert response.status_code == 200
+    data = response.json()
+    assert data['summary']['total_events'] == 6
+    assert data['summary']['unique_peers'] == 2
+    assert data['summary']['allow_count'] == 3
+    assert data['summary']['block_count'] == 2
+    assert (data['asn_name'], data['rdns']) == ('D', 'b.example.test')
+    assert sorted(p['peer_ip'] for p in data['peers_as_source']) == [host, '2001:db8::2', '2001:db8::2']
+    assert sorted(p['peer_ip'] for p in data['peers_as_destination']) == [host, '2001:db8::2']
+    empty = pg_flows.get('/api/flows/host-detail', params={**BOUNDS, 'ip': '192.0.2.99'}).json()
+    assert empty['summary'] == {'total_events': 0, 'allow_count': 0, 'block_count': 0,
+                                'unique_peers': 0, 'first_seen': None, 'last_seen': None}
+    assert empty['peers_as_source'] == empty['peers_as_destination'] == []
+
+
+def test_pair_export_service_mode_ignores_nulls_and_retains_tie_order(pg_flows):
+    import csv
+    import io
+
+    conn = pg_flows.synthetic_connection
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM logs")
+        cur.executemany("""INSERT INTO logs
+            (timestamp,log_type,src_ip,dst_ip,dst_port,protocol,service_name,rule_action)
+            VALUES ('2026-01-02T12:00:00Z','firewall','192.0.2.12','2001:db8::2',%s,%s,%s,%s)""", [
+            (443, 'TCP', None, 'allow'), (443, 'TCP', None, 'block'),
+            (443, 'tcp', 'Beta', 'allow'), (443, 'tcp', 'Alpha', 'redirect'),
+            (80, 'TCP', 'Other', 'allow'), (80, 'tcp', 'HTTPS', 'allow'),
+            (80, 'TCP', 'Other', 'allow'), (53, 'UDP', None, 'block'),
+        ])
+        cur.execute("""SELECT dst_port,MODE() WITHIN GROUP (ORDER BY service_name),
+                              COUNT(*) FILTER (WHERE rule_action='allow'),
+                              COUNT(*) FILTER (WHERE rule_action='block')
+                       FROM logs GROUP BY dst_port ORDER BY COUNT(*) DESC""")
+        expected = cur.fetchall()
+    conn.commit()
+    response = pg_flows.get('/api/stats/ip-pairs/csv', params=BOUNDS)
+    assert response.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(response.text)))
+    assert [(int(r['port']), r['service'] or None, int(r['allow_count']), int(r['block_count']))
+            for r in rows] == expected
+
+
+def test_inventory_timestamp_ties_choose_consistent_graph_and_host_names(pg_flows):
+    conn = pg_flows.synthetic_connection
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO unifi_clients(ip,device_name,hostname,last_seen) VALUES
+            ('192.0.2.10','Zulu',NULL,now()), ('192.0.2.10',NULL,'Alpha',now()),
+            ('192.0.2.10','Beta',NULL,now());
+            INSERT INTO unifi_devices(ip,device_name,model) VALUES
+            ('198.51.100.20','Zulu',NULL), ('198.51.100.20',NULL,'Alpha'),
+            ('198.51.100.20','Delta',NULL)""")
+    conn.commit()
+    graph = pg_flows.get('/api/flows/graph', params=_flow_params()).json()
+    for ip, name in [('192.0.2.10', 'Beta'), ('198.51.100.20', 'Delta')]:
+        host = pg_flows.get('/api/flows/host-detail', params={**_flow_params(), 'ip': ip}).json()
+        assert graph['device_names'][ip] == host['device_name'] == name

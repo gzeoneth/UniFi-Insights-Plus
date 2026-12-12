@@ -40,11 +40,13 @@ def test_log_page_names_use_bounded_ip_joins(identity_routes):
     response = api.get('/api/logs?time_range=1h')
     assert response.status_code == 200
     sql = cur.execute.call_args.args[0]
-    assert 'WHERE ip = page.src_ip' in sql
-    assert 'WHERE ip = page.dst_ip' in sql
+    assert 'SELECT src_ip AS ip FROM page' in sql
+    assert 'UNION SELECT dst_ip FROM page' in sql
+    assert sql.count('ip = ANY(ARRAY(SELECT ip FROM ips))') == 2
+    assert sql.count('SELECT DISTINCT ON (ip)') == 2
     assert 'c1.mac = page.mac_address' not in sql
     assert 'd1.mac = page.mac_address' not in sql
-    assert sql.count('LIMIT 1') == 4
+    assert 'LATERAL' not in sql
     assert 'bad_device.ip != page.src_ip' in sql
     assert 'bad_client.ip != page.src_ip' in sql
 

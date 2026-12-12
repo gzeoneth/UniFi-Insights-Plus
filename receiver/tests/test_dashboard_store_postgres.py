@@ -1399,3 +1399,33 @@ def test_ready_worker_notices_truncate_and_rebuilds_without_restart(dashboard_st
         fixture.assert_matches_raw()
     finally:
         _stop_worker(worker, stop, connections)
+
+
+def test_source_probe_batches_catalog_checks_and_recovers_missing_store(dashboard_store_db):
+    from unittest.mock import Mock
+
+    fixture = dashboard_store_db
+    fixture.add()
+    reader = fixture.connect()
+    # A missing projection must roll back only the probe, leaving a usable
+    # snapshot for raw SQL on this same connection.
+    with reader.cursor() as cur:
+        assert choose_dashboard_source(cur, NOW - timedelta(hours=1), None)[0] == 'logs'
+        cur.execute('SELECT count(*) FROM logs')
+        assert cur.fetchone() == (1,)
+    reader.commit()
+
+    fixture.install()
+    fixture.finish()
+    with reader.cursor(cursor_factory=RealDictCursor) as cur:
+        spy = Mock(wraps=cur)
+        assert choose_dashboard_source(spy, NOW - timedelta(hours=1), None)[0] == 'dashboard_events'
+        assert spy.execute.call_count <= 5
+        cur.execute("SELECT current_setting('transaction_isolation') AS isolation, "
+                    "current_setting('transaction_read_only') AS read_only")
+        assert cur.fetchone() == {'isolation': 'repeatable read', 'read_only': 'on'}
+        cur.execute("""SELECT relation::regclass::text AS name FROM pg_locks
+            WHERE pid=pg_backend_pid() AND mode='AccessShareLock' AND granted
+              AND relation IN ('logs'::regclass, 'dashboard_events'::regclass)""")
+        assert {row['name'] for row in cur.fetchall()} == {'logs', 'dashboard_events'}
+    reader.commit()

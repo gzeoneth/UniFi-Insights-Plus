@@ -53,15 +53,21 @@ def overview_result(rows):
     }
 
 
+# Expression statistics use these same literals. Hours and days can follow
+# local clock transitions, so only replace date_trunc for fixed UTC periods.
+FIXED_MINUTES = {'5m': 5, '15m': 15, 'hour': 60, 'day': 1440}
+
+
+def period_expression(bucket, *, utc=False):
+    if bucket in ('5m', '15m') or (utc and bucket in FIXED_MINUTES):
+        return f"date_bin(interval '{FIXED_MINUTES[bucket]} minutes', timestamp, 'epoch'::timestamptz)"
+    if bucket in ('hour', 'day', 'week', 'month'):
+        return f"date_trunc('{bucket}', timestamp)"
+    raise ValueError('unsupported dashboard bucket')
+
+
 def series_query(bucket, scope, *, source='logs'):
-    if bucket in ('5m', '15m'):
-        # Fixed UTC boundaries stay aligned between refreshes. Both raw and
-        # projected timestamps are timestamptz. PostgreSQL 14+ supports date_bin.
-        period = f"date_bin(interval '{bucket[:-1]} minutes', timestamp, 'epoch'::timestamptz)"
-    elif bucket in ('hour', 'day', 'week', 'month'):
-        period = f"date_trunc('{bucket}', timestamp)"
-    else:
-        raise ValueError('unsupported dashboard bucket')
+    period = period_expression(bucket)
     where, params = scope
     return f"""
         SELECT {period} AS period, COUNT(*) AS total,
@@ -86,7 +92,7 @@ def series_result(rows):
     return totals, actions
 
 
-def zone_query(where):
+def zone_query(where, *, source='logs'):
     """Count repeated endpoint pairs before the small per-zone aggregation.
 
     Normalization matches the previous DISTINCT row expression, including INET
@@ -104,10 +110,10 @@ def zone_query(where):
                    COUNT(*) AS total,
                    COUNT(*) FILTER (WHERE rule_action = 'allow') AS allow_count,
                    COUNT(*) FILTER (WHERE rule_action = 'block') AS block_count
-            FROM logs WHERE {where}
+            FROM {dashboard_relation(source)} WHERE {where}
                 AND interface_in IS NOT NULL AND interface_out IS NOT NULL
-            GROUP BY interface_in, interface_out,
-                     set_masklen(src_ip, -1), set_masklen(dst_ip, -1)
+            GROUP BY set_masklen(src_ip, -1), set_masklen(dst_ip, -1),
+                     interface_in, interface_out
         ) pairs
         GROUP BY interface_in, interface_out ORDER BY total DESC
     """

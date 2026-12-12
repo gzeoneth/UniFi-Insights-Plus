@@ -2,6 +2,50 @@
 
 The changes were tested against the upstream v3.7.2 base using synthetic events and disposable local databases. No live collector, gateway or production database was modified for these checks.
 
+## Database performance, 3.7.2-gzeon.16
+
+The baseline was `731a4ad` (.15). All workloads below used synthetic records in disposable PostgreSQL 16 databases. Timings are local measurements. Real hardware, disk activity, update patterns, filter selectivity and database cache state can change both costs and benefits.
+
+### Combined Dashboard
+
+A logged database held 50 million initial events and additional test writes. The older 45 million rows were sparse. Five million recent rows included synthetic payloads and metadata. Only the recent interval had complete Dashboard projection coverage. The raw table had a reduced index set for this fixture. Timed reads ran with four CPUs, 4 GiB of memory, 512 MiB shared buffers, 8 MiB work memory and JIT disabled. Both versions used the same analyzed projection, fixed 24-hour lower bound, configuration and data.
+
+| Combined response | .15 | .16 first request | .16 repeat |
+| --- | ---: | ---: | ---: |
+| 4,973,727 events | 3,673 ms | 3,546 ms | 166 ms |
+| Exact rule-name exclusion, 4,823,916 visible | 4,101 ms | 3,871 ms | 169 ms |
+
+Three paired rounds alternated which version ran first. Each .16 process started with empty application caches and made two repeat requests per profile. The table shows medians. All complete responses matched after JSON key sorting. Measurements include source checks, SQL, driver fetches and handler assembly. Authentication, HTTP and rendering are excluded. PostgreSQL and filesystem caches were not flushed.
+
+An initial implementation sorted approximately 4.8 million events and wrote over 24,000 temporary blocks on the plain Overview and Charts query. Grouping by action before counting and collecting expression statistics eliminated that spill on the measured plan. The planner can still choose another plan, particularly before the first analyze cycle. A new interval or changes to historical groups can require a fresh scan.
+
+During a separate local FastAPI TestClient run, a direct writer committed 1,150 events in batches of 50 at half-second intervals. Following the initial requests, ten 1,000-row log page requests took a median 19 ms and ten combined 24-hour requests took 196 ms. Totals matched chart sums within each response. There was no network or authentication overhead. This measures concurrent database writes, excluding UDP processing and historical copying.
+
+With capture enabled, separate 1,000-row insert and commit trials took median 11.06 ms with interval tracking off and 10.96 ms with tracking on. The corresponding 95th percentiles were 13.72 and 15.19 ms. These short samples (32 and 40 batches) cannot establish production ingestion capacity. The new counters require extra writes.
+
+### Smaller controlled comparisons
+
+| Workload on one million events | .15 | .16 |
+| --- | ---: | ---: |
+| 1,000-row cursor page, planning and execution | 4.29 ms | 2.42 ms |
+| First 50 rows with exact count, local API | 45.27 ms | 17.20 ms |
+| First 50 rows with exact count and exclusion, local API | 219.71 ms | 63.49 ms |
+| Default graph SQL | 626 ms | 226 ms |
+| Busy host SQL | 560 ms | 219 ms |
+| Zone matrix SQL | 670 ms | 636 ms |
+| IP pair list SQL | 478 ms | 434 ms |
+| IP pair export SQL | 1,013 ms | 602 ms |
+
+Log pages used 2,000 synthetic clients and 30 devices. The large page touched 2,820 buffers, down from 7,299. Flow SQL measurements used a separate fixture, four alternating trials with `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)` and result comparisons. They exclude HTTP, rendering and source probes. Export temporary writes increased from 5,723 to 5,948 blocks despite lower elapsed time.
+
+High-cardinality rankings can make the first request more expensive. In a separate memory-backed test with about 70,000 DNS groups and 134,000 address groups, .15 ranked the events in 854 ms. A .16 first fill took 1,041 ms, followed by a 307 ms median across five repeats. Oversized groups take the direct path. See [interval limits and opt-out](dashboard-analytics.md#incremental-aggregates-in-16).
+
+### Release checks
+
+The receiver run passed 1,776 tests, including PostgreSQL upgrade and restore, concurrent snapshots, projection coverage, time zones, ingestion, filter equivalence, high-cardinality rankings and the large map benchmarks. The embedded PostgreSQL startup and rollback check passed separately inside the AMD64 image. All 392 UI tests and the initial asset budget check passed.
+
+The local AMD64 archive passed checksum verification. An isolated instance with native HTTPS, authentication and analytics enabled accepted a synthetic UDP event, served filtered log pages, event details, CSV, Dashboard and Flow responses, and updated previously computed rankings after a late insert, change and delete. No deployment or production speedup is implied.
+
 ## Console performance and usability, 3.7.2-gzeon.15
 
 The baseline is `a1042e3` (.14). Both production UI builds used the same local Chrome, screen size, synthetic traffic and intercepted API. Each measurement used six fresh browser contexts per version, alternating their order. Times are medians through the second animation frame after the expected content appeared. They include local fixture handling and browser work. They exclude a real collector, network and database.

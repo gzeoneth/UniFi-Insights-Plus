@@ -13,28 +13,17 @@ from psycopg2.extras import RealDictCursor
 
 from db import get_config
 from dashboard_queries import zone_query
+from flow_queries import FlowScope, graph_query, host_peers_query
 from request_work import phase
 from deps import get_conn, put_conn, enricher_db
 from ip_identity import load_identity_config, annotate_ip
 from query_helpers import (build_log_query, validate_time_params, ALLOWED_DIMENSIONS,
                           device_name_client_lateral, device_name_device_lateral,
-                          device_name_coalesce)
+                          device_name_coalesce, CLIENT_NAME_ORDER, DEVICE_NAME_ORDER)
 
 logger = logging.getLogger('api.flows')
 
 router = APIRouter()
-
-# SQL expressions for each dimension — never interpolate user input directly
-DIMENSION_EXPRS = {
-    'src_ip': "host(src_ip)",
-    'dst_ip': "host(dst_ip)",
-    'dst_port': "COALESCE(dst_port::text, 'Unknown')",
-    'protocol': "COALESCE(LOWER(protocol), 'unknown')",
-    'service_name': "COALESCE(service_name, 'Unknown')",
-    'direction': "COALESCE(direction, 'unknown')",
-    'interface_in': "COALESCE(interface_in, 'unknown')",
-    'interface_out': "COALESCE(interface_out, 'unknown')",
-}
 
 MAX_NODES = 200
 MAX_LINKS = 400
@@ -163,7 +152,7 @@ def _lookup_ip_info(conn, nodes):
                    vlan
             FROM unifi_clients
             WHERE ip IN ({placeholders})
-            ORDER BY ip, last_seen DESC NULLS LAST
+            ORDER BY ip, {CLIENT_NAME_ORDER}, mac
         """, ip_list)
         for row in cur.fetchall():
             if row['device_name']:
@@ -179,7 +168,7 @@ def _lookup_ip_info(conn, nodes):
                        COALESCE(device_name, model) AS device_name
                 FROM unifi_devices
                 WHERE ip IN ({ph})
-                ORDER BY ip, updated_at DESC NULLS LAST
+                ORDER BY ip, {DEVICE_NAME_ORDER}, mac
             """, missing)
             for row in cur.fetchall():
                 if row['device_name']:
@@ -239,40 +228,27 @@ def get_flow_graph(
 
     time_range, time_from, time_to = validate_time_params(time_range, time_from, time_to)
 
-    where, params = build_log_query(
+    scope = FlowScope(
         log_type=log_type, time_range=time_range, time_from=time_from, time_to=time_to,
-        src_ip=None, dst_ip=None, ip=None, direction=direction,
-        rule_action=rule_action, rule_name=None, country=None, threat_min=None,
-        search=None, service=None, interface=interface,
+        direction=direction, rule_action=rule_action, interface=interface,
         filter_rules=filter_rules, exclude_groups=exclude_groups,
     )
-
-    dim_a_expr = DIMENSION_EXPRS[dims[0]]
-    dim_b_expr = DIMENSION_EXPRS[dims[1]]
-    dim_c_expr = DIMENSION_EXPRS[dims[2]]
-
     requested_top_n = top_n
-    base_params = params + ip_params_extra
-
-    # Single-pass: one GROUP BY query, then Python-side top-N remapping.
-    # This replaces the old 4-CTE pattern that re-scanned filtered rows 4+ times.
-    sql = f"""
-    SELECT ({dim_a_expr})::text AS a,
-           ({dim_b_expr})::text AS b,
-           ({dim_c_expr})::text AS c,
-           COUNT(*) AS value
-    FROM logs
-    WHERE {where}
-      AND src_ip IS NOT NULL AND dst_ip IS NOT NULL
-      {ip_filter}
-    GROUP BY 1, 2, 3
-    """
+    # An unfiltered firewall graph can use idx_logs_flow_agg without
+    # visiting the raw heap. Prefer that path over reading the projection.
+    covered_by_index = (
+        log_type == 'firewall' and not (direction or rule_action or interface
+                                        or filter_rules or exclude_groups)
+        and set(dims) <= {'src_ip', 'dst_ip', 'dst_port', 'protocol'}
+    )
 
     conn = get_conn()
     try:
         with conn.cursor() as cur:
+            source, where, params = scope.resolve(cur, prefer_raw=bool(ip) or covered_by_index)
             with phase('query'):
-                cur.execute(sql, base_params)
+                cur.execute(graph_query(dims, where + ip_filter, source=source),
+                            params + ip_params_extra)
             nodes, links, top_n = _bounded_sankey(cur, dims, requested_top_n)
         device_names, gateway_vlans, vpn_badges = _lookup_ip_info(conn, nodes)
         with phase('commit'):
@@ -316,23 +292,19 @@ def get_zone_matrix(
 ):
     time_range, time_from, time_to = validate_time_params(time_range, time_from, time_to)
 
-    where, params = build_log_query(
+    scope = FlowScope(
         log_type=log_type, time_range=time_range, time_from=time_from, time_to=time_to,
-        src_ip=None, dst_ip=None, ip=None, direction=direction,
-        rule_action=rule_action, rule_name=None, country=None, threat_min=None,
-        search=None, service=None, interface=None,
+        direction=direction, rule_action=rule_action,
         filter_rules=filter_rules, exclude_groups=exclude_groups,
     )
-
-    sql = zone_query(where)
-
     labels = get_config(enricher_db, 'interface_labels', {}) or {}
 
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            source, where, params = scope.resolve(cur)
             with phase('query'):
-                cur.execute(sql, params)
+                cur.execute(zone_query(where, source=source), params)
                 rows = cur.fetchall()
         with phase('commit'):
             conn.commit()
@@ -400,40 +372,33 @@ def get_host_detail(
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            # 1. Summary
-            cur.execute(f"""
-                SELECT
-                    COUNT(*) AS total_events,
-                    COUNT(*) FILTER (WHERE rule_action = 'allow') AS allow_count,
-                    COUNT(*) FILTER (WHERE rule_action = 'block') AS block_count,
-                    COUNT(DISTINCT CASE WHEN src_ip = %s::inet THEN host(dst_ip) ELSE host(src_ip) END) AS unique_peers,
-                    MIN(timestamp) AS first_seen,
-                    MAX(timestamp) AS last_seen,
-                    MAX(asn_name) AS asn_name,
-                    MAX(rdns) AS rdns
-                FROM logs
-                WHERE {host_where}
-            """, [ip] + host_params)
-            summary = dict(cur.fetchone())
+            # The summary, both peer lists and the independent port scan
+            # must describe one snapshot even while ingestion continues.
+            cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+            with phase('query'):
+                cur.execute(host_peers_query(host_where), host_params + [ip, ip, ip])
+                summary = dict(cur.fetchone())
+            peers_out_raw = summary.pop('peers_out') or []
+            peers_in_raw = summary.pop('peers_in') or []
             # Convert timestamps to ISO strings
             for k in ('first_seen', 'last_seen'):
                 if summary[k]:
                     summary[k] = summary[k].isoformat()
 
-            # 2. Device info
-            cur.execute("""
+            # Device info
+            cur.execute(f"""
                 SELECT COALESCE(device_name, hostname, oui) AS device_name,
                        network, vlan, mac
                 FROM unifi_clients WHERE ip = %s::inet
-                ORDER BY last_seen DESC NULLS LAST LIMIT 1
+                ORDER BY {CLIENT_NAME_ORDER}, mac LIMIT 1
             """, [ip])
             device = cur.fetchone()
             if not device:
-                cur.execute("""
+                cur.execute(f"""
                     SELECT COALESCE(device_name, model) AS device_name,
                            NULL AS network, NULL AS vlan, mac
                     FROM unifi_devices WHERE ip = %s::inet
-                    ORDER BY updated_at DESC NULLS LAST LIMIT 1
+                    ORDER BY {DEVICE_NAME_ORDER}, mac LIMIT 1
                 """, [ip])
                 device = cur.fetchone()
             device = dict(device) if device else {"device_name": None, "network": None, "vlan": None, "mac": None}
@@ -452,42 +417,6 @@ def get_host_detail(
             device['asn_name'] = summary.pop('asn_name', None)
             device['rdns'] = summary.pop('rdns', None)
 
-            # 3. Top outbound peers (this IP as source)
-            src_where = f"{where} AND src_ip = %s::inet"
-            src_params = params + [ip]
-            cur.execute(f"""
-                SELECT host(dst_ip) AS peer_ip,
-                       COUNT(*) AS count,
-                       COUNT(*) FILTER (WHERE rule_action = 'allow') AS allow_count,
-                       COUNT(*) FILTER (WHERE rule_action = 'block') AS block_count,
-                       MAX(asn_name) AS asn_name,
-                       MAX(rdns) AS rdns
-                FROM logs
-                WHERE {src_where} AND dst_ip IS NOT NULL
-                GROUP BY dst_ip
-                ORDER BY count DESC
-                LIMIT 10
-            """, src_params)
-            peers_out_raw = [dict(r) for r in cur.fetchall()]
-
-            # 4. Top inbound peers (this IP as destination)
-            dst_where = f"{where} AND dst_ip = %s::inet"
-            dst_params = params + [ip]
-            cur.execute(f"""
-                SELECT host(src_ip) AS peer_ip,
-                       COUNT(*) AS count,
-                       COUNT(*) FILTER (WHERE rule_action = 'allow') AS allow_count,
-                       COUNT(*) FILTER (WHERE rule_action = 'block') AS block_count,
-                       MAX(asn_name) AS asn_name,
-                       MAX(rdns) AS rdns
-                FROM logs
-                WHERE {dst_where} AND src_ip IS NOT NULL
-                GROUP BY src_ip
-                ORDER BY count DESC
-                LIMIT 10
-            """, dst_params)
-            peers_in_raw = [dict(r) for r in cur.fetchall()]
-
             # Bulk-enrich peer device names (single query for all peers)
             all_peer_ips = list({p['peer_ip'] for p in peers_out_raw + peers_in_raw})
             peer_name_map = {}
@@ -503,21 +432,23 @@ def get_host_detail(
             for peer in peers_out_raw + peers_in_raw:
                 peer['device_name'] = peer_name_map.get(peer['peer_ip'])
 
-            # 5. Port/service breakdown
-            cur.execute(f"""
-                SELECT dst_port, COALESCE(service_name, 'Unknown') AS service_name,
-                       COALESCE(LOWER(protocol), 'unknown') AS protocol,
-                       COUNT(*) AS count
-                FROM logs
-                WHERE {host_where}
-                  AND dst_port IS NOT NULL
-                GROUP BY dst_port, service_name, protocol
-                ORDER BY count DESC
-                LIMIT 15
-            """, host_params)
-            ports = [dict(r) for r in cur.fetchall()]
+            # Keep port aggregation independent to permit parallel partial
+            # aggregation in both scans for hosts with large histories.
+            with phase('query'):
+                cur.execute(f"""
+                    SELECT dst_port, COALESCE(service_name, 'Unknown') AS service_name,
+                           COALESCE(LOWER(protocol), 'unknown') AS protocol,
+                           COUNT(*) AS count
+                    FROM logs
+                    WHERE {host_where} AND dst_port IS NOT NULL
+                    GROUP BY dst_port, service_name, protocol
+                    ORDER BY count DESC
+                    LIMIT 15
+                """, host_params)
+                ports = [dict(r) for r in cur.fetchall()]
 
-        conn.commit()
+        with phase('commit'):
+            conn.commit()
 
         return {
             "ip": ip,

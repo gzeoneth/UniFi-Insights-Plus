@@ -48,11 +48,11 @@ def choose_dashboard_source(cur, cutoff, exclude_groups):
     if not enabled() or not projection_eligible(exclude_groups):
         return 'logs', raw_scope
     with phase('analytics_setup'):
-        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-        # TRUNCATE is not MVCC-safe. Hold the same lightweight relation lock
-        # as an ordinary raw SELECT before establishing the state snapshot.
-        cur.execute('LOCK TABLE logs IN ACCESS SHARE MODE')
-        cur.execute('SAVEPOINT dashboard_store_probe')
+        # Send the static setup commands together. TRUNCATE is not MVCC-safe:
+        # lock logs before the optional store and before any snapshot read.
+        cur.execute("""SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+                       LOCK TABLE logs IN ACCESS SHARE MODE;
+                       SAVEPOINT dashboard_store_probe""")
         try:
             # Repair/re-enable can clear only the derived relation while
             # ordinary writes continue. Lock it before the first snapshot

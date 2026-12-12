@@ -13,10 +13,12 @@ from db import get_config, get_wan_ips_from_config
 from dashboard_queries import (overview_query, overview_result, series_query,
                                series_result, dashboard_relation)
 from dashboard_source import choose_dashboard_source
+from dashboard_summary import incremental_summary
 from request_work import phase, RequestGone
+from flow_queries import FlowScope
 from deps import get_conn, put_conn, enricher_db
 from ip_identity import load_identity_config, annotate_record, annotate_ip
-from query_helpers import (parse_time_range, build_log_query, validate_time_params,
+from query_helpers import (parse_time_range, validate_time_params,
                           device_name_client_lateral, device_name_device_lateral, device_name_coalesce)
 
 logger = logging.getLogger('api.stats')
@@ -113,26 +115,13 @@ def _query_top_blocked_internal_ips(cur, cutoff, scope=None):
     return [dict(r) for r in cur.fetchall()]
 
 
-def _query_top_threat_ips(cur, cutoff, exclude_ips, scope=None, *, source='logs'):
+def _query_top_threat_ips(cur, cutoff, exclude_ips, scope=None, *, source='logs', window=None):
     """Top scored remote IPs; outbound scores belong to the destination."""
-    where, query_params = scope or ('timestamp >= %s', [cutoff])
-    query = (
-        "WITH top_ips AS ("
-        " SELECT remote_ip, COUNT(*) AS count, MAX(geo_country) AS country,"
-        " MAX(asn_name) AS asn, MAX(geo_city) AS city, MAX(rdns) AS rdns,"
-        " MAX(threat_score) AS threat_score, MAX(threat_categories) AS threat_categories,"
-        " MAX(timestamp) AS last_seen"
-        f" FROM {dashboard_relation(source)} WHERE {where} AND threat_score>50 AND remote_ip IS NOT NULL"
-        " AND host(remote_ip)!=ALL(%s)"
-        " GROUP BY remote_ip ORDER BY MAX(threat_score) DESC,count DESC,remote_ip LIMIT 10"
-        ") SELECT host(s.remote_ip) AS ip,s.count,s.country,s.asn,s.city,s.rdns,"
-        " s.threat_score,COALESCE(s.threat_categories,t.threat_categories) AS threat_categories,"
-        " s.last_seen FROM top_ips s LEFT JOIN ip_threats t ON s.remote_ip=t.ip"
-        " ORDER BY s.threat_score DESC,s.count DESC,s.remote_ip"
-    )
+    from dashboard_tables import THREATS
+
+    scope = scope or ('timestamp >= %s', [cutoff])
     with phase('query'), phase('stats_threats'):
-        cur.execute(query, [*query_params, exclude_ips])
-        rows = cur.fetchall()
+        rows = THREATS.execute(cur, scope, source, [exclude_ips], window)
     results = []
     for r in rows:
         row = dict(r)
@@ -196,9 +185,11 @@ def _query_top_active_internal_ips(cur, cutoff, scope=None):
 
 def _query_dashboard_tables(cur, cutoff, scope=None, *, source='logs'):
     """Keep all top-N outputs with two broad scans and a selective threat scan."""
-    from dashboard_tables import dimension_tables_sql, address_tables_sql
+    from dashboard_tables import DIMENSIONS, ADDRESSES
+    from dashboard_windows import window_for
 
-    where, query_params = scope or ('timestamp >= %s', [cutoff])
+    scope = scope or ('timestamp >= %s', [cutoff])
+    window = window_for(cur, cutoff, scope, source=source)
     dimension_fields = {
         'top_blocked_countries': 'country', 'top_allowed_countries': 'country',
         'top_blocked_services': 'service_name', 'top_allowed_services': 'service_name',
@@ -212,8 +203,7 @@ def _query_dashboard_tables(cur, cutoff, scope=None, *, source='logs'):
     }
     result = {name: [] for name in (*dimension_fields, *address_fields, 'top_threat_ips')}
     with phase('query'), phase('stats_dimensions'):
-        cur.execute(dimension_tables_sql(where, source=source), query_params)
-        dimensions = cur.fetchall()
+        dimensions = DIMENSIONS.execute(cur, scope, source, [], window)
     for row in dimensions:
         result[row['category']].append({dimension_fields[row['category']]: row['label'],
                                         'count': row['count']})
@@ -221,13 +211,12 @@ def _query_dashboard_tables(cur, cutoff, scope=None, *, source='logs'):
     exclude_ips = _build_exclude_ips()
     gateway_ips = get_config(enricher_db, 'gateway_ips') or []
     with phase('query'), phase('stats_addresses'):
-        cur.execute(address_tables_sql(where, source=source),
-                    [*query_params, exclude_ips, gateway_ips, exclude_ips, cutoff])
-        addresses = cur.fetchall()
+        addresses = ADDRESSES.execute(
+            cur, scope, source, [exclude_ips, gateway_ips, exclude_ips, cutoff], window)
     for row in addresses:
         result[row['category']].append({field: row[field] for field in address_fields[row['category']]})
     result['top_threat_ips'] = _query_top_threat_ips(
-        cur, cutoff, exclude_ips, scope=scope, source=source)
+        cur, cutoff, exclude_ips, scope=scope, source=source, window=window)
     _annotate_internal_ips(result['top_blocked_internal_ips'], result['top_active_internal_ips'])
     return result
 
@@ -241,6 +230,10 @@ def _get_bucket(time_range):
         '180d': 'month', '365d': 'month',
     }
     return bucket_map.get(time_range, 'day')
+
+
+def _chart_bucket(time_range):
+    return {'1h': '5m', '6h': '15m'}.get(time_range, _get_bucket(time_range))
 
 
 def _query_overview(cur, cutoff, scope=None, *, source='logs'):
@@ -276,10 +269,13 @@ def get_stats(
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             source, scope = choose_dashboard_source(cur, cutoff, exclude_groups)
-            summary = _query_overview(cur, cutoff, scope if exclude_groups else None, source=source)
+            shared = incremental_summary(cur, cutoff, bucket, scope, source)
+            summary = (shared[0] if shared is not None else
+                       _query_overview(cur, cutoff, scope if exclude_groups else None, source=source))
             tables = _query_dashboard_tables(cur, cutoff, scope=scope, source=source)
-            logs_over_time, traffic_by_action = _query_timeseries(
-                cur, cutoff, bucket, scope=scope, source=source)
+            logs_over_time, traffic_by_action = (
+                shared[1] if shared is not None else
+                _query_timeseries(cur, cutoff, bucket, scope=scope, source=source))
         with phase('commit'):
             conn.commit()
         return {
@@ -313,7 +309,9 @@ def get_stats_overview(
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             source, scope = choose_dashboard_source(cur, cutoff, exclude_groups)
-            summary = _query_overview(cur, cutoff, scope if exclude_groups else None, source=source)
+            shared = incremental_summary(cur, cutoff, _chart_bucket(time_range), scope, source)
+            summary = (shared[0] if shared is not None else
+                       _query_overview(cur, cutoff, scope if exclude_groups else None, source=source))
 
         with phase('commit'):
             conn.commit()
@@ -368,15 +366,17 @@ def get_stats_charts(
 
     # Keep legacy /api/stats on its existing hourly resolution. The dashboard
     # needs more than one or two points to show changes within the last hour.
-    bucket = {'1h': '5m', '6h': '15m'}.get(time_range, _get_bucket(time_range))
+    bucket = _chart_bucket(time_range)
 
     _stats_scope(cutoff, exclude_groups)
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             source, scope = choose_dashboard_source(cur, cutoff, exclude_groups)
-            logs_over_time, traffic_by_action = _query_timeseries(
-                cur, cutoff, bucket, scope=scope, source=source)
+            shared = incremental_summary(cur, cutoff, bucket, scope, source, stage='stats_charts')
+            logs_over_time, traffic_by_action = (
+                shared[1] if shared is not None else
+                _query_timeseries(cur, cutoff, bucket, scope=scope, source=source))
 
         with phase('commit'):
             conn.commit()
@@ -393,6 +393,74 @@ def get_stats_charts(
     finally:
         put_conn(conn)
 
+
+def _ip_pairs_sql(where, source):
+    return f"""
+    WITH pair_counts AS (
+        SELECT
+            src_ip, dst_ip, dst_port, LOWER(protocol) AS protocol,
+            MAX(service_name) AS service_name,
+            COUNT(*) AS total_count,
+            COUNT(*) FILTER (WHERE rule_action = 'allow') AS allow_count,
+            COUNT(*) FILTER (WHERE rule_action = 'block') AS block_count,
+            MAX(threat_score) AS max_threat_score,
+            MAX(asn_name) AS asn_name,
+            MAX(direction) AS direction
+        FROM {dashboard_relation(source)}
+        WHERE {where}
+          AND src_ip IS NOT NULL AND dst_ip IS NOT NULL
+          AND dst_port IS NOT NULL AND protocol IS NOT NULL
+        GROUP BY src_ip, dst_ip, dst_port, LOWER(protocol)
+        ORDER BY total_count DESC, src_ip, dst_ip, dst_port, LOWER(protocol)
+        LIMIT %s
+    )
+    SELECT
+        host(p.src_ip) AS src_ip, host(p.dst_ip) AS dst_ip,
+        p.dst_port, p.protocol, p.service_name,
+        p.total_count, p.allow_count, p.block_count, p.max_threat_score, p.asn_name, p.direction,
+        {device_name_coalesce('cs', 'ds', 'src_device_name')},
+        {device_name_coalesce('cd', 'dd', 'dst_device_name')}
+    FROM pair_counts p
+    {device_name_client_lateral('p.src_ip', 'cs')}
+    {device_name_device_lateral('p.src_ip', 'ds')}
+    {device_name_client_lateral('p.dst_ip', 'cd')}
+    {device_name_device_lateral('p.dst_ip', 'dd')}
+    ORDER BY p.total_count DESC, p.src_ip, p.dst_ip, p.dst_port, p.protocol
+    """
+
+
+def _ip_pairs_csv_sql(where, source):
+    # MODE over the entire scan prevents partial aggregation. Group service
+    # frequencies first, then rank distinct labels per pair. A null service
+    # contributes to totals but wins only if all labels are null. Ties choose
+    # the first service in the same collation as MODE ... ORDER BY service_name.
+    return f"""
+        WITH frequencies AS (
+            SELECT src_ip, dst_ip, dst_port, LOWER(protocol) AS protocol,
+                   service_name, COUNT(*) AS n,
+                   COUNT(*) FILTER (WHERE rule_action = 'allow') AS allow_count,
+                   COUNT(*) FILTER (WHERE rule_action = 'block') AS block_count
+            FROM {dashboard_relation(source)}
+            WHERE {where}
+              AND src_ip IS NOT NULL AND dst_ip IS NOT NULL
+              AND dst_port IS NOT NULL AND protocol IS NOT NULL
+            GROUP BY src_ip, dst_ip, dst_port, LOWER(protocol), service_name
+        ), ranked AS (
+            SELECT DISTINCT ON (src_ip, dst_ip, dst_port, protocol)
+                   src_ip, dst_ip, dst_port, protocol, service_name AS service,
+                   (SUM(allow_count) OVER pair)::bigint AS allow_count,
+                   (SUM(block_count) OVER pair)::bigint AS block_count,
+                   SUM(n) OVER pair AS total
+            FROM frequencies
+            WINDOW pair AS (PARTITION BY src_ip, dst_ip, dst_port, protocol)
+            ORDER BY src_ip, dst_ip, dst_port, protocol, service_name IS NULL, n DESC, service_name
+        )
+        SELECT host(src_ip) AS source_ip, host(dst_ip) AS destination_ip,
+               dst_port AS port, protocol, service, allow_count, block_count
+        FROM ranked
+        ORDER BY total DESC, src_ip, dst_ip, dst_port, protocol
+        LIMIT 10000
+    """
 
 
 @router.get("/api/stats/ip-pairs")
@@ -417,72 +485,34 @@ def get_ip_pairs(
 ):
     time_range, time_from, time_to = validate_time_params(time_range, time_from, time_to)
 
-    # Pass dst_port and protocol through build_log_query (they use = matching)
-    where, params = build_log_query(
+    scope = FlowScope(
         log_type=log_type, time_range=time_range, time_from=time_from, time_to=time_to,
-        src_ip=None, dst_ip=None, ip=None, direction=direction,
-        rule_action=rule_action, rule_name=None, country=None, threat_min=None,
-        search=None, service=service, interface=interface,
-        dst_port=dst_port, protocol=protocol,
-        filter_rules=filter_rules, exclude_groups=exclude_groups,
+        direction=direction, rule_action=rule_action, service=service, interface=interface,
+        dst_port=dst_port, protocol=protocol, filter_rules=filter_rules, exclude_groups=exclude_groups,
     )
-
-    # Exact-match filters for cross-filtering (NOT through build_log_query LIKE path)
-    where, params = _apply_ip_filters(where, params, src_ip, dst_ip, interface_in, interface_out)
-
-    sql = f"""
-    WITH pair_counts AS (
-        SELECT
-            src_ip, dst_ip, dst_port, LOWER(protocol) AS protocol,
-            MAX(service_name) AS service_name,
-            COUNT(*) AS total_count,
-            COUNT(*) FILTER (WHERE rule_action = 'allow') AS allow_count,
-            COUNT(*) FILTER (WHERE rule_action = 'block') AS block_count,
-            MAX(threat_score) AS max_threat_score,
-            MAX(asn_name) AS asn_name,
-            MAX(direction) AS direction
-        FROM logs
-        WHERE {where}
-          AND src_ip IS NOT NULL AND dst_ip IS NOT NULL
-          AND dst_port IS NOT NULL AND protocol IS NOT NULL
-        GROUP BY src_ip, dst_ip, dst_port, LOWER(protocol)
-        ORDER BY total_count DESC
-        LIMIT %s
-    )
-    SELECT
-        host(p.src_ip) AS src_ip, host(p.dst_ip) AS dst_ip,
-        p.dst_port, p.protocol, p.service_name,
-        p.total_count, p.allow_count, p.block_count, p.max_threat_score, p.asn_name, p.direction,
-        """ + device_name_coalesce('cs', 'ds', 'src_device_name') + """,
-        """ + device_name_coalesce('cd', 'dd', 'dst_device_name') + """
-    FROM pair_counts p
-    """ + device_name_client_lateral('p.src_ip', 'cs') + """
-    """ + device_name_device_lateral('p.src_ip', 'ds') + """
-    """ + device_name_client_lateral('p.dst_ip', 'cd') + """
-    """ + device_name_device_lateral('p.dst_ip', 'dd') + """
-    ORDER BY p.total_count DESC
-    """
-    params.append(limit)
+    extra, args = _apply_ip_filters('', [], src_ip, dst_ip, interface_in, interface_out)
 
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, params)
-            pairs = [dict(r) for r in cur.fetchall()]
-
-        # Enrich with gateway + WAN + VPN device names
-        cfg = load_identity_config(enricher_db)
-        for pair in pairs:
-            annotate_record(cfg, pair)
-
-        conn.commit()
-        return {"pairs": pairs}
+            source, where, params = scope.resolve(cur, prefer_raw=bool(src_ip or dst_ip))
+            with phase('query'):
+                cur.execute(_ip_pairs_sql(where + extra, source), [*params, *args, limit])
+                pairs = [dict(r) for r in cur.fetchall()]
+        with phase('commit'):
+            conn.commit()
     except Exception as e:
         conn.rollback()
         logger.exception("Error fetching IP pairs")
         raise HTTPException(status_code=500, detail="Internal server error") from e
     finally:
         put_conn(conn)
+
+    # Do not hold a pooled connection during identity lookups or annotation.
+    cfg = load_identity_config(enricher_db)
+    for pair in pairs:
+        annotate_record(cfg, pair)
+    return {"pairs": pairs}
 
 
 @router.get("/api/stats/ip-pairs/csv")
@@ -507,40 +537,21 @@ def get_ip_pairs_csv(
     """Stream all filtered IP pairs as CSV (hard cap 10,000 rows)."""
     time_range, time_from, time_to = validate_time_params(time_range, time_from, time_to)
 
-    where, params = build_log_query(
+    scope = FlowScope(
         log_type=log_type, time_range=time_range, time_from=time_from, time_to=time_to,
-        src_ip=None, dst_ip=None, ip=None, direction=direction,
-        rule_action=rule_action, rule_name=None, country=None, threat_min=None,
-        search=None, service=service, interface=interface,
-        dst_port=dst_port, protocol=protocol,
-        filter_rules=filter_rules, exclude_groups=exclude_groups,
+        direction=direction, rule_action=rule_action, service=service, interface=interface,
+        dst_port=dst_port, protocol=protocol, filter_rules=filter_rules, exclude_groups=exclude_groups,
     )
-
-    where, params = _apply_ip_filters(where, params, src_ip, dst_ip, interface_in, interface_out)
-
-    sql = f"""
-    SELECT
-        host(src_ip) AS source_ip, host(dst_ip) AS destination_ip,
-        dst_port AS port, LOWER(protocol) AS protocol,
-        MODE() WITHIN GROUP (ORDER BY service_name) AS service,
-        COUNT(*) FILTER (WHERE rule_action = 'allow') AS allow_count,
-        COUNT(*) FILTER (WHERE rule_action = 'block') AS block_count
-    FROM logs
-    WHERE {where}
-      AND src_ip IS NOT NULL AND dst_ip IS NOT NULL
-      AND dst_port IS NOT NULL AND protocol IS NOT NULL
-    GROUP BY src_ip, dst_ip, dst_port, LOWER(protocol)
-    ORDER BY (COUNT(*)) DESC
-    LIMIT 10000
-    """
+    extra, args = _apply_ip_filters('', [], src_ip, dst_ip, interface_in, interface_out)
 
     timestamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
 
     conn = get_conn()
     try:
         with conn.cursor() as cur:
+            source, where, params = scope.resolve(cur, prefer_raw=bool(src_ip or dst_ip))
             with phase('query'):
-                cur.execute(sql, params)
+                cur.execute(_ip_pairs_csv_sql(where + extra, source), params + args)
             columns = [desc[0] for desc in cur.description]
             response = csv_download(f'ip_pairs_{timestamp}.csv', columns, cur)
         with phase('commit'):

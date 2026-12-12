@@ -48,8 +48,13 @@ def test_covered_source_uses_snapshot_and_relation_lock(eligible):
     relation, scope = source.choose_dashboard_source(cur, CUTOFF, GROUPS)
     assert relation == 'dashboard_events'
     sqls = [call.args[0] for call in cur.execute.call_args_list]
-    assert sqls[0] == 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'
-    assert sqls[1] == 'LOCK TABLE logs IN ACCESS SHARE MODE'
+    assert [q.strip() for q in sqls[0].split(';')] == [
+        'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY',
+        'LOCK TABLE logs IN ACCESS SHARE MODE',
+        'SAVEPOINT dashboard_store_probe',
+    ]
+    assert sqls[1:] == ['LOCK TABLE dashboard_events IN ACCESS SHARE MODE',
+                        'RELEASE SAVEPOINT dashboard_store_probe']
     assert 'security_ips OR security_cef' in scope[0]
     assert 'raw_log' not in scope[0]
 

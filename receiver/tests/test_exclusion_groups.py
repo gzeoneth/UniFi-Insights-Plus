@@ -349,3 +349,72 @@ def test_named_profile_roundtrip_has_no_implicit_private_defaults(pg_scope):
     for value in (None, '[]', {}):
         assert client.post('/api/views', json={'name': 'Invalid', 'filters': {
             'view_type': 'exclusions', 'exclude_groups': value}}).status_code == 400
+
+
+@pytest.mark.parametrize('group_by,prefix', [
+    ('src_ip', None), ('dst_ip', None), ('src_ip', 24), ('dst_ip', 16),
+    ('country', None), ('asn', None), ('service', None), ('rule_name', None),
+])
+def test_projected_log_summaries_match_raw_with_masks_nulls_and_exclusions(
+        pg_scope, monkeypatch, group_by, prefix):
+    import dashboard_source
+    connection, client = pg_scope
+    with connection.cursor() as cur:
+        cur.execute("""UPDATE logs SET src_ip = CASE id
+            WHEN 2 THEN '192.0.2.10/24'::inet WHEN 3 THEN '2001:db8::1/64'::inet
+            WHEN 4 THEN NULL ELSE src_ip END,
+            dst_ip = CASE id WHEN 2 THEN '2001:db8::2/64'::inet
+            WHEN 3 THEN '198.51.100.10/24'::inet ELSE dst_ip END,
+            geo_country='ZZ', asn_name='Example network', service_name='Example service';
+            CREATE TEMP TABLE dashboard_events AS
+                SELECT id,timestamp,src_ip,dst_ip,geo_country,asn_name,service_name,rule_name,
+                       rule_action,hostname,protocol, id IN (6,7,9) AS security_ips,
+                       id=8 AS security_cef FROM logs""")
+    connection.commit()
+    state = {'healthy': True, 'schema_version': 1, 'complete': True}
+    snapshot = MagicMock(return_value=state)
+    monkeypatch.setattr(dashboard_source, 'snapshot_state', snapshot)
+    params = {'group_by': group_by, 'exclude_groups': json.dumps(PROFILE),
+              'filter_rules': json.dumps([condition('protocol', 'tcp')])}
+    if prefix:
+        params['prefix_length'] = prefix
+        params['having_min_unique_ips'] = 1
+
+    def rows():
+        response = client.get('/api/logs/aggregate', params=params)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body['view_counts'] == {'total': 10, 'visible': 9, 'hidden': 1}
+        # Tied ranks have no specified order.
+        return sorted(body['data'], key=lambda row: json.dumps(row, sort_keys=True))
+
+    monkeypatch.setenv('DASHBOARD_ANALYTICS_ENABLED', 'false')
+    expected = rows()
+    snapshot.assert_not_called()
+    monkeypatch.setenv('DASHBOARD_ANALYTICS_ENABLED', 'true')
+    assert rows() == expected
+    snapshot.assert_called_once()
+    if group_by in ('src_ip', 'dst_ip') and prefix is None:
+        with connection.cursor() as cur:
+            cur.execute(f"""SELECT {group_by}::text,COUNT(*)
+                FROM logs WHERE id<>1 GROUP BY {group_by}::text""")
+            assert {r[group_by]: r['total'] for r in expected} == dict(cur.fetchall())
+
+
+def test_projected_preview_uses_raw_examples_and_protects_security_events(pg_scope, monkeypatch):
+    import dashboard_source
+    connection, client = pg_scope
+    with connection.cursor() as cur:
+        cur.execute("""UPDATE logs SET rule_desc='Example description';
+            CREATE TEMP TABLE dashboard_events AS
+                SELECT id,timestamp,hostname,rule_name,rule_action,
+                       id IN (6,7,9) AS security_ips, id=8 AS security_cef FROM logs""")
+    connection.commit()
+    snapshot = MagicMock(return_value={'healthy': True, 'schema_version': 1, 'complete': True})
+    monkeypatch.setattr(dashboard_source, 'snapshot_state', snapshot)
+    monkeypatch.setenv('DASHBOARD_ANALYTICS_ENABLED', 'true')
+    preview = client.get('/api/logs/exclusion-preview', params={
+        'exclude_groups': json.dumps(PROFILE)}).json()
+    snapshot.assert_called_once()
+    assert preview['view_counts'] == {'total': 10, 'hidden': 1, 'visible': 9}
+    assert [r['rule_desc'] for r in preview['examples']] == ['Example description']

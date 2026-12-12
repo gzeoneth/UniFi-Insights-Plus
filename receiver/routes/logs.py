@@ -13,13 +13,16 @@ from pydantic import BaseModel, Field
 from psycopg2.extensions import cursor as TupleCursor
 from psycopg2.extras import RealDictCursor
 
+from aggregate_source import choose_aggregate_source
+from dashboard_queries import dashboard_relation
+from dashboard_source import PROJECTED_SECURITY
 from csv_export import csv_download
 from db import get_config, get_wan_ips_from_config
 from deps import get_conn, put_conn, enricher_db, ttl_cache
 from ip_identity import load_identity_config, annotate_record, annotate_ip
-from query_helpers import (build_log_query, validate_time_params,
+from query_helpers import (build_log_query, validate_time_params, parse_time_range,
                           device_name_client_lateral, device_name_device_lateral,
-                          device_name_coalesce)
+                          device_name_coalesce, CLIENT_NAME_ORDER, DEVICE_NAME_ORDER)
 from log_pagination import (filter_fingerprint, new_window, encode_cursor, decode_cursor,
                             next_cursor as make_next_cursor)
 from services import get_service_description
@@ -65,6 +68,74 @@ def _source_device_name_select(row_alias, client_alias='c1', device_alias='d1'):
         ) THEN NULL ELSE {stored} END"""
     return (f'COALESCE({client_alias}.device_name, {client_alias}.hostname, {client_alias}.oui, '
             f'{device_alias}.device_name, {device_alias}.model, {safe_stored}) AS src_device_name')
+
+
+def _page_sql(where, sort_col, sort_dir, table, capture_max):
+    """Resolve both endpoints once per distinct IP within the bounded page.
+
+    The array probes keep indexed lookups available on large inventories.
+    Deduplicating the latest rows before joining prevents repeated IPs in the
+    inventory from multiplying the page. Only trusted SQL fragments enter here.
+    """
+    if table:
+        columns = [*_TABLE_COLUMNS, 'src_device_name', 'dst_device_name', 'mac_address']
+        if sort_col not in columns:
+            columns.append(sort_col)
+        inner = ', '.join(columns)
+    else:
+        inner = '*'
+    # The first cursor request needs the same global ID horizon even if none
+    # of the events match. An outer join emits a single empty row in that case.
+    page_from = 'page'
+    extra = ''
+    if capture_max:
+        page_from = '(SELECT COALESCE(MAX(id), 0) AS max_id FROM logs) b LEFT JOIN page ON true'
+        extra = ', b.max_id AS _cursor_max_id'
+    return f"""
+        WITH page AS MATERIALIZED (
+            SELECT {inner} FROM logs WHERE {where}
+            ORDER BY {sort_col} {sort_dir}, id {sort_dir} LIMIT %s OFFSET %s
+        ), ips AS MATERIALIZED (
+            SELECT src_ip AS ip FROM page WHERE src_ip IS NOT NULL
+            UNION SELECT dst_ip FROM page WHERE dst_ip IS NOT NULL
+        ), clients AS MATERIALIZED (
+            SELECT DISTINCT ON (ip) ip, device_name, hostname, oui
+            FROM unifi_clients WHERE ip = ANY(ARRAY(SELECT ip FROM ips))
+            ORDER BY ip, {CLIENT_NAME_ORDER}
+        ), devices AS MATERIALIZED (
+            SELECT DISTINCT ON (ip) ip, device_name, model
+            FROM unifi_devices WHERE ip = ANY(ARRAY(SELECT ip FROM ips))
+            ORDER BY ip, {DEVICE_NAME_ORDER}
+        )
+        SELECT {_TABLE_SELECT if table else 'page.*'},
+            {_source_device_name_select('page')},
+            {device_name_coalesce('c2', 'd2', 'dst_device_name', 'page.dst_device_name')}
+            {extra}
+        FROM {page_from}
+        LEFT JOIN clients c1 ON c1.ip = page.src_ip
+        LEFT JOIN clients c2 ON c2.ip = page.dst_ip
+        LEFT JOIN devices d1 ON d1.ip = page.src_ip
+        LEFT JOIN devices d2 ON d2.ip = page.dst_ip
+        ORDER BY page.{sort_col} {sort_dir}, page.id {sort_dir}
+    """
+
+
+# Other filters require columns missing from the narrow store (raw text,
+# description) or can use selective indexes which only exist on logs.
+_SUMMARY_FILTERS = frozenset({
+    'log_type', 'time_range', 'time_from', 'time_to', 'direction', 'rule_action',
+    'country', 'interface', 'vpn_only', 'asn', 'protocol', 'filter_rules',
+})
+
+
+def _summary_scope(cur, filters, exclude_groups, raw):
+    """Resolve the source once, before reading the count or aggregation."""
+    if any(key not in _SUMMARY_FILTERS and value is not None for key, value in filters.items()):
+        return 'logs', *raw
+    source = choose_aggregate_source(cur, filters['time_from'], filters['filter_rules'], exclude_groups)
+    if source == 'logs':
+        return 'logs', *raw
+    return source, *build_log_query(**filters, security_predicates=PROJECTED_SECURITY)
 
 
 @router.get("/api/logs")
@@ -126,9 +197,13 @@ def get_logs(
         state = decode_cursor(cursor, fingerprint) if cursor else new_window(
             fingerprint, time_range, time_from, time_to)
         query_filters.update(time_range=None, time_from=state['from'], time_to=state['to'])
+    elif time_range:
+        # Resolve once so the coverage decision and both SQL statements see
+        # the very same lower bound, even across a coverage boundary.
+        query_filters.update(time_range=None, time_from=parse_time_range(time_range))
     base_where, base_params = build_log_query(**query_filters)
-    # Validate exclusions before checking out a pooled connection.
-    append_exclusions(base_where, base_params, exclude_groups)
+    where, params = append_exclusions(base_where, base_params, exclude_groups)
+    opening = state is not None and state['max_id'] is None
 
     allowed_sorts = {
         'timestamp', 'log_type', 'src_ip', 'dst_ip', 'src_port', 'dst_port',
@@ -142,22 +217,29 @@ def get_logs(
     view_counts = total = count_ms = None
     conn = get_conn()
     try:
-        with phase('query'), conn.cursor(cursor_factory=RealDictCursor) as cur:
-            started = perf_counter()
-            if state is not None:
-                if state['max_id'] is None:
-                    cur.execute('SELECT COALESCE(MAX(id), 0) AS max_id FROM logs')
-                    state['max_id'] = cur.fetchone()['max_id']
-                base_where += ' AND id <= %s'
-                base_params = base_params + [state['max_id']]
-            setup_ms = (perf_counter() - started) * 1000
-            if count_mode == 'exact':
+        if count_mode == 'exact':
+            with phase('query'), conn.cursor(cursor_factory=RealDictCursor) as cur:
                 started = perf_counter()
-                view_counts = query_view_counts(cur, base_where, base_params, exclude_groups)
-                count_ms = (perf_counter() - started) * 1000
+                # Prefer the raw time index for fresh requests. Recounts
+                # and exclusions would otherwise scan many wide heap rows.
+                source = 'logs'
+                if where != base_where or (state is not None and not opening):
+                    source, base_where, base_params = _summary_scope(
+                        cur, query_filters, exclude_groups, (base_where, base_params))
+                if state is not None and not opening:
+                    base_where += ' AND id <= %s'
+                    base_params.append(state['max_id'])
+                view_counts = query_view_counts(cur, base_where, base_params, exclude_groups,
+                                                source=source, capture_max=opening)
+                if opening:
+                    state['max_id'] = view_counts.pop('max_id')
                 total = view_counts['visible']
-            where, params = append_exclusions(base_where, base_params, exclude_groups)
-            if state is not None and state['after'] is not None:
+                count_ms = (perf_counter() - started) * 1000
+
+        if state is not None and state['max_id'] is not None:
+            where += ' AND id <= %s'
+            params.append(state['max_id'])
+            if state['after'] is not None:
                 comparator = '>' if sort_dir == 'ASC' else '<'
                 where += f' AND (timestamp, id) {comparator} (%s::timestamptz, %s)'
                 params += state['after']
@@ -166,30 +248,21 @@ def get_logs(
         # per cell on refresh. Keep full results on their existing API path.
         with phase('query'), conn.cursor(cursor_factory=TupleCursor if table else RealDictCursor) as cur:
             started = perf_counter()
-            # Bound joins to one page. The id tiebreaker makes timestamp ties
-            # deterministic in both directions, including legacy offset mode.
-            cur.execute(
-                f"""WITH page AS (
-                        SELECT * FROM logs WHERE {where}
-                        ORDER BY {sort_col} {sort_dir}, id {sort_dir} LIMIT %s OFFSET %s
-                    )
-                    SELECT {_TABLE_SELECT if table else 'page.*'},
-                        {_source_device_name_select('page')},
-                        {device_name_coalesce('c2', 'd2', 'dst_device_name', 'page.dst_device_name')}
-                    FROM page
-                    {device_name_client_lateral('page.src_ip', 'c1')}
-                    {device_name_client_lateral('page.dst_ip', 'c2')}
-                    {device_name_device_lateral('page.src_ip', 'd1')}
-                    {device_name_device_lateral('page.dst_ip', 'd2')}
-                    ORDER BY page.{sort_col} {sort_dir}, page.id {sort_dir}""",
-                params + [per_page + 1, offset]
-            )
+            capture_max = opening and count_mode == 'none'
+            cur.execute(_page_sql(where, sort_col, sort_dir, table, capture_max),
+                        params + [per_page + 1, offset])
             if table:
                 columns = [col[0] for col in cur.description]
                 rows = [dict(zip(columns, row, strict=True)) for row in cur]
             else:
                 rows = cur.fetchall()
-            query_ms = setup_ms + (perf_counter() - started) * 1000
+            if capture_max:
+                state['max_id'] = rows[0]['_cursor_max_id']
+                if rows[0]['id'] is None:
+                    rows = []
+                for row in rows:
+                    del row['_cursor_max_id']
+            query_ms = (perf_counter() - started) * 1000
         with phase('commit'):
             conn.commit()
     except Exception as e:
@@ -299,16 +372,15 @@ def get_logs_aggregate(
         raise HTTPException(status_code=400, detail="having_min_unique_ips requires prefix_length when grouping by src_ip")
 
     time_range, time_from, time_to = validate_time_params(time_range, time_from, time_to)
-    where, params = build_log_query(
-        log_type, time_range, time_from, time_to,
-        src_ip, dst_ip, ip, direction, rule_action,
-        rule_name, country, threat_min, search, service,
-        interface, vpn_only, asn=asn,
+    filters = dict(
+        log_type=log_type, time_range=None, time_from=time_from or parse_time_range(time_range),
+        time_to=time_to, src_ip=src_ip, dst_ip=dst_ip, ip=ip, direction=direction,
+        rule_action=rule_action, rule_name=rule_name, country=country, threat_min=threat_min,
+        search=search, service=service, interface=interface, vpn_only=vpn_only, asn=asn,
         dst_port=dst_port, src_port=src_port, protocol=protocol, filter_rules=filter_rules,
     )
-
-    base_where, base_params = where, params
-    where, params = append_exclusions(where, params, exclude_groups)
+    raw = build_log_query(**filters)
+    raw_scope = append_exclusions(*raw, exclude_groups)
 
     # Build GROUP BY expression and per-clause param lists
     sql_expr, alias = _GROUP_BY_MAP[group_by]
@@ -328,6 +400,9 @@ def get_logs_aggregate(
     # With CIDR collapsing, each group contains many IPs so the counts
     # remain useful.
     is_grouping_individual_ips = not collapsing_cidrs
+    # INET equality includes the mask. Group native values first and
+    # format addresses only for output, retaining the existing CIDR path.
+    group_expr = _CIDR_COLUMN.get(group_by, sql_expr) if is_grouping_individual_ips else sql_expr
     select_parts = [f"{sql_expr} AS {alias}", "COUNT(*) AS total"]
     if not (group_by == 'src_ip' and is_grouping_individual_ips):
         select_parts.append("COUNT(DISTINCT src_ip) AS unique_src_ips")
@@ -353,27 +428,29 @@ def get_logs_aggregate(
 
     having_sql = f"HAVING {' AND '.join(having_parts)}" if having_parts else ""
 
-    sql = f"""
-        SELECT {', '.join(select_parts)}
-        FROM logs
-        WHERE {where}
-        GROUP BY {sql_expr}
-        {having_sql}
-        ORDER BY total DESC
-        LIMIT %s
-    """
-
-    # Assemble params in SQL clause order to match the %s placeholders:
-    #   SELECT → WHERE → GROUP BY → HAVING → LIMIT
-    final_params = select_params + params + group_params + having_params + [limit]
-
     conn = get_conn()
     try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            view_counts = query_view_counts(cur, base_where, base_params, exclude_groups) if exclude_groups else None
-            cur.execute(sql, final_params)
+        with phase('query'), conn.cursor(cursor_factory=RealDictCursor) as cur:
+            source, base_where, base_params = _summary_scope(cur, filters, exclude_groups, raw)
+            if source == 'logs':
+                where, params = raw_scope
+            else:
+                where, params = append_exclusions(
+                    base_where, base_params, exclude_groups, security_predicates=PROJECTED_SECURITY)
+            view_counts = (query_view_counts(cur, base_where, base_params, exclude_groups,
+                                             source=source) if exclude_groups else None)
+            cur.execute(f"""
+                SELECT {', '.join(select_parts)}
+                FROM {dashboard_relation(source)}
+                WHERE {where}
+                GROUP BY {group_expr}
+                {having_sql}
+                ORDER BY total DESC
+                LIMIT %s
+            """, select_params + params + group_params + having_params + [limit])
             rows = [dict(r) for r in cur.fetchall()]
-        conn.commit()
+        with phase('commit'):
+            conn.commit()
         return {
             'group_by': group_by,
             'view_counts': view_counts,
@@ -530,20 +607,26 @@ def preview_exclusions(
 ):
     """Preview how many current-scope events would be hidden, without writing."""
     time_range, time_from, time_to = validate_time_params(time_range, time_from, time_to)
-    base_where, base_params = build_log_query(
-        log_type, time_range, time_from, time_to,
-        src_ip, dst_ip, ip, direction, rule_action,
-        rule_name, country, threat_min, search, service,
-        interface, vpn_only, asn=asn, dst_port=dst_port, src_port=src_port,
-        protocol=protocol, filter_rules=filter_rules,
+    filters = dict(
+        log_type=log_type, time_range=None, time_from=time_from or parse_time_range(time_range),
+        time_to=time_to, src_ip=src_ip, dst_ip=dst_ip, ip=ip, direction=direction,
+        rule_action=rule_action, rule_name=rule_name, country=country, threat_min=threat_min,
+        search=search, service=service, interface=interface, vpn_only=vpn_only, asn=asn,
+        dst_port=dst_port, src_port=src_port, protocol=protocol, filter_rules=filter_rules,
     )
+    raw = build_log_query(**filters)
     conditions, params = compile_exclusions(exclude_groups)
     conn = get_conn()
     try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            view_counts = query_view_counts(cur, base_where, base_params, exclude_groups)
+        with phase('query'), conn.cursor(cursor_factory=RealDictCursor) as cur:
+            source, base_where, base_params = (_summary_scope(cur, filters, exclude_groups, raw)
+                                              if conditions else ('logs', *raw))
+            view_counts = query_view_counts(cur, base_where, base_params, exclude_groups,
+                                            source=source)
             examples = []
             if conditions and view_counts['hidden']:
+                # Examples require the original rule description.
+                base_where, base_params = raw
                 cur.execute(
                     f"SELECT id, timestamp, hostname, rule_name, rule_desc, rule_action, "
                     f"host(src_ip) AS src_ip, host(dst_ip) AS dst_ip, protocol, src_port, dst_port "

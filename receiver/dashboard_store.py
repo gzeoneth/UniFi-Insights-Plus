@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import logging
 import os
+import time
 
 import psycopg2
 from psycopg2 import errors, extensions
@@ -110,6 +111,25 @@ def _exists(cur, qualified_name):
     return next(iter(row.values())) is not None if isinstance(row, Mapping) else row[0] is not None
 
 
+# Installation and snapshot reads share both catalog queries and validators.
+_INDEX_NAMES = ['dashboard_events_pkey', 'idx_dashboard_events_time']
+_INDEX_SQL = """SELECT json_agg(json_build_array(
+        c.relname,i.indisvalid,i.indisready,i.indisprimary,
+        i.indisunique,i.indnkeyatts,i.indnatts,i.indpred IS NULL,
+        i.indexprs IS NULL,m.amname,i.indoption::smallint[],
+        ARRAY(SELECT a.attname FROM unnest(i.indkey::smallint[]) WITH ORDINALITY k(attnum,n)
+              LEFT JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
+              ORDER BY k.n))) AS store_indexes
+        FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+        JOIN pg_am m ON m.oid=c.relam
+        WHERE i.indrelid=to_regclass(%s) AND c.relname=ANY(%s)"""
+_COLUMN_SQL = """SELECT json_agg(json_build_array(
+        a.attrelid=to_regclass(%s),a.attname,a.atttypid::bigint,
+        a.atttypmod,a.attcollation::bigint,a.attnotnull)) AS store_columns
+        FROM pg_attribute a WHERE a.attrelid IN (to_regclass(%s),to_regclass(%s))
+          AND a.attnum>0 AND NOT a.attisdropped"""
+
+
 def snapshot_state(cur):
     """Read coverage in the caller's transaction; no result or auth caching.
 
@@ -119,22 +139,26 @@ def snapshot_state(cur):
     """
     if not _exists(cur, 'dashboard_store_state'):
         return None
-    cur.execute("""SELECT s.*,
+    # The state, durability and catalog checks all belong to this snapshot.
+    # Positional arrays keep catalog rows compact and independent of cursor type.
+    cur.execute(f"""SELECT s.*,
         (SELECT count(*) = 4 FROM pg_trigger t
          WHERE t.tgrelid='logs'::regclass AND NOT t.tgisinternal
-           AND t.tgname=ANY(%s) AND t.tgenabled IN ('O','A')) AS triggers_enabled
-        FROM dashboard_store_state s WHERE s.id=1""", [list(TRIGGER_NAMES)])
+           AND t.tgname=ANY(%s) AND t.tgenabled IN ('O','A')) AS triggers_enabled,
+        EXISTS(SELECT 1 FROM pg_class c WHERE c.oid=to_regclass('dashboard_events')
+          AND c.relkind='r' AND c.relpersistence='p') AS store_logged,
+        ({_INDEX_SQL}) AS store_indexes, ({_COLUMN_SQL}) AS store_columns
+        FROM dashboard_store_state s WHERE s.id=1""",
+                [list(TRIGGER_NAMES), 'dashboard_events', _INDEX_NAMES,
+                 'logs', 'logs', 'dashboard_events'])
     state = _row_dict(cur, cur.fetchone())
     if state is None:
         return None
-    cur.execute("""SELECT EXISTS(
-        SELECT 1 FROM pg_class c WHERE c.oid=to_regclass('dashboard_events')
-          AND c.relkind='r' AND c.relpersistence='p')""")
-    row = cur.fetchone()
-    logged = next(iter(row.values())) if isinstance(row, Mapping) else row[0]
-    indexes = _index_status(cur, 'dashboard_events')
+    logged = state.pop('store_logged')
+    indexes = _validate_indexes(state.pop('store_indexes') or ())
+    columns = state.pop('store_columns') or ()
     state['healthy'] = bool(state['triggers_enabled'] and logged
-                            and _columns_valid(cur, 'logs', 'dashboard_events')
+                            and _valid_columns(columns)
                             and indexes.get('dashboard_events_pkey', {}).get('exact')
                             and indexes.get('idx_dashboard_events_time', {}).get('exact')
                             and state['schema_version'] == SCHEMA_VERSION)
@@ -194,19 +218,13 @@ class _IndexRepairNeeded(Exception):
 
 
 def _index_status(cur, facts):
-    cur.execute("""SELECT c.relname,i.indisvalid,i.indisready,i.indisprimary,
-        i.indisunique,i.indnkeyatts,i.indnatts,i.indpred IS NULL AS unpartial,
-        i.indexprs IS NULL AS unexpressed,m.amname,i.indoption::smallint[],
-        ARRAY(SELECT a.attname FROM unnest(i.indkey::smallint[]) WITH ORDINALITY k(attnum,n)
-              LEFT JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
-              ORDER BY k.n) AS keys
-        FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
-        JOIN pg_am m ON m.oid=c.relam
-        WHERE i.indrelid=to_regclass(%s) AND c.relname=ANY(%s)""",
-                [facts, ['dashboard_events_pkey', 'idx_dashboard_events_time']])
+    cur.execute(_INDEX_SQL, [facts, _INDEX_NAMES])
+    return _validate_indexes(_row_dict(cur, cur.fetchone())['store_indexes'] or ())
+
+
+def _validate_indexes(rows):
     result = {}
-    for raw in cur.fetchall():
-        row = tuple(raw.values()) if isinstance(raw, Mapping) else raw
+    for row in rows:
         name, valid, ready, primary, unique, nkeys, natts, plain, expressions, method, options, keys = row
         expected = ('id',) if name == 'dashboard_events_pkey' else ('timestamp', 'id')
         shape = (tuple(keys) == expected and nkeys == len(expected)
@@ -221,13 +239,13 @@ def _index_status(cur, facts):
 
 
 def _columns_valid(cur, logs, facts):
-    cur.execute("""SELECT a.attrelid=to_regclass(%s) AS raw,a.attname,
-        a.atttypid,a.atttypmod,a.attcollation,a.attnotnull
-        FROM pg_attribute a WHERE a.attrelid IN (to_regclass(%s),to_regclass(%s))
-          AND a.attnum>0 AND NOT a.attisdropped""", [logs, logs, facts])
+    cur.execute(_COLUMN_SQL, [logs, logs, facts])
+    return _valid_columns(_row_dict(cur, cur.fetchone())['store_columns'] or ())
+
+
+def _valid_columns(rows):
     source, target = {}, {}
-    for raw in cur.fetchall():
-        row = tuple(raw.values()) if isinstance(raw, Mapping) else raw
+    for row in rows:
         is_raw, name, type_oid, modifier, collation, not_null = row
         (source if is_raw else target)[name] = (type_oid, modifier, collation, not_null)
     if set(target) != set(EVENT_COLUMNS):
@@ -322,6 +340,8 @@ def install_schema(connection):
             # reuse its previous coverage or stale ON-CONFLICT rows.
             cur.execute(f'TRUNCATE {facts}')
             _reset_state(cur, state, 'pending')
+        import dashboard_windows
+        dashboard_windows.install(cur, schema)
         for statement in _trigger_functions(schema):
             cur.execute(statement)
         transitions = {
@@ -615,6 +635,7 @@ def run_dashboard_store_worker(conn_params, stop_event, connection_callback=None
     """Resume bounded time-band copying after intake is available."""
     connection = None
     pause_reason = None
+    next_prune = 0
 
     def close_connection():
         nonlocal connection
@@ -641,12 +662,6 @@ def run_dashboard_store_worker(conn_params, stop_event, connection_callback=None
                 continue
             try:
                 if connection is None:
-                    if not ensure_dashboard_store(conn_params, connection_callback=connection_callback,
-                                                  stop_event=stop_event):
-                        stop_event.wait(30)
-                        continue
-                    if stop_event.is_set():
-                        break
                     connection = _connect(conn_params)
                     if connection_callback is not None:
                         connection_callback(connection)
@@ -658,6 +673,27 @@ def run_dashboard_store_worker(conn_params, stop_event, connection_callback=None
                         close_connection()
                         stop_event.wait(5)
                         continue
+                    # Only the advisory owner may reinstall the version triggers.
+                    # Changing their OIDs invalidates every process's aggregates.
+                    def register_setup(active):
+                        if connection_callback is not None:
+                            connection_callback(active if active is not None else connection)
+
+                    if not ensure_dashboard_store(conn_params, connection_callback=register_setup,
+                                                  stop_event=stop_event):
+                        close_connection()
+                        stop_event.wait(30)
+                        continue
+                    if stop_event.is_set():
+                        break
+                if time.monotonic() >= next_prune:
+                    import dashboard_windows
+                    next_prune = time.monotonic() + 3600
+                    if dashboard_windows.enabled():
+                        with connection, connection.cursor() as cur:
+                            cur.execute("SET LOCAL lock_timeout='500ms'")
+                            cur.execute("SET LOCAL statement_timeout='2s'")
+                            dashboard_windows.prune(cur)
                 if not backfill_enabled():
                     # Keep capture installed and retain the idle advisory owner.
                     # Existing coverage and cursors remain valid while new

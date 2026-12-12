@@ -8,7 +8,15 @@ Timestamp sorting uses a cursor containing the last timestamp and row ID. The ID
 
 Pausing Log Stream stops its automatic row requests. Hidden tabs also suspend polling and abort obsolete requests. Refreshes run serially, with the next scheduled after the current request finishes. Changing filters cancels or discards obsolete browser responses. The API attempts to cancel an active read after a GET client disconnects and discards the affected database connection. Cancellation is best effort; database statement timeouts remain in place.
 
-API and MCP callers retain exact counts and offset pagination by default. Opt into `count_mode=none` and `pagination=cursor` for timestamp browsing. Use `next_cursor` to advance and `page_cursor` to repeat or count the current page, keeping the original filters. `total`, `pages` and `view_counts` are null when counts are skipped. `timings.query_ms` measures page-query work and the initial cursor boundary lookup; `timings.count_ms` measures the optional count. Neither includes HTTP transit or serialization.
+API and MCP callers retain exact counts and offset pagination by default. Opt into `count_mode=none` and `pagination=cursor` for timestamp browsing. Use `next_cursor` to advance and `page_cursor` to repeat or count the current page, keeping the original filters. `total`, `pages` and `view_counts` are null when counts are skipped. `timings.query_ms` measures page-query work. `timings.count_ms` measures the optional count. The first cursor boundary is part of the count when one was requested and part of the page query otherwise. Neither includes HTTP transit or serialization.
+
+## Database reads in .16
+
+The initial cursor page and the global event ID limit share one database statement when counts are skipped. An exact count can return the limit from its own snapshot. Each page resolves the latest inventory records once per distinct address. Equal recency values use the same label ordering in the page, event details and Flow View.
+
+Flow graphs aggregate normalized native addresses and ports before converting them to display strings. A host's summary and both peer lists share one scan. The port list uses the same database snapshot. Pair exports count service frequencies before choosing each pair's most frequent label.
+
+When [Dashboard analytics](dashboard-analytics.md#incremental-aggregates-in-16) covers the range, compatible broad counts, aggregations, exclusion previews, Flow and IP pair requests can read the smaller event table. Exact IP lookups, unsupported predicates, event details and unprepared ranges still use raw logs. The analytics switch defaults to off. See [measurements](fork-validation.md#database-performance-372-gzeon16) for initial and repeat costs.
 
 ## Console behavior in .15
 
@@ -18,15 +26,15 @@ The table renders a window of rows with a buffer. Browser Find can only search m
 
 **System** opens API and collector information. The collection warning opens **Operations → Health** directly. **Rule usage** and **Retention** load on demand. Use **Exclusions** in the header to manage profiles. When the embedding extension signals that its tab is hidden, periodic reads pause until both the frame and browser tab are visible.
 
-The Dashboard displays the oldest response time across its loaded sections. Refresh bypasses stored traffic results. The one-hour chart uses five-minute buckets and the six-hour chart uses fifteen-minute buckets. The combined stats endpoint retains its original resolution. The Security summary uses its own scope regardless of exclusions.
+The Dashboard displays the oldest response time across its loaded sections. Refresh bypasses the browser traffic cache. The server still validates any reusable aggregates against its current database snapshot. The one-hour chart uses five-minute buckets and the six-hour chart uses fifteen-minute buckets. The combined stats endpoint retains its original resolution. The Security summary uses its own scope regardless of exclusions.
 
 The production build emits gzip variants for larger JavaScript and CSS files. Hashed assets have a one-year immutable cache lifetime. The HTML entry point revalidates on each visit. Run `npm run build && node check-build.mjs` from `ui` to verify the variants and the 135 KiB initial JS and CSS transfer budget. See the [measurements and limitations](fork-validation.md#console-performance-and-usability-372-gzeon15).
 
 ## Optional Dashboard analytics
 
-Version `.13` can maintain a narrow, transactionally synchronized event table for the Overview, Tables and Charts Dashboard reads, including the combined stats API and MCP call. It omits raw message payloads and uses two indexes. Enable it explicitly with `DASHBOARD_ANALYTICS_ENABLED=true`; see [setup, coverage and rollback](dashboard-analytics.md). Unprepared history and profiles requiring omitted fields use ordinary raw queries. Flow, Operations, Security and Log Stream keep their existing query paths.
+Version `.13` can maintain a narrow, transactionally synchronized event table for the Overview, Tables and Charts Dashboard reads, including the combined stats API and MCP call. It omits raw message payloads and uses two indexes. Enable it explicitly with `DASHBOARD_ANALYTICS_ENABLED=true`; see [setup, coverage and rollback](dashboard-analytics.md). Unprepared history and profiles requiring omitted fields use ordinary raw queries. Operations and Security keep their existing query paths.
 
-Server-Timing also reports the Overview, dimensions, addresses, threats and Charts stages separately, alongside total SQL time. These values identify the expensive stage; they do not include browser rendering or network transit.
+Authenticated responses report SQL and fetch stages in `Server-Timing`. In .16, `stats_validation` measures the interval check. A combined request can count both Overview and Charts in `stats_overview`, so `stats_charts` can be absent. The three ranking stages remain separate. Time a new window and a repeat with the same filters, then compare both with the browser's full request duration. Timings overlap.
 
 Version `.14` adds `DASHBOARD_ANALYTICS_BACKFILL_ENABLED=false` to pause older-history copying while preserving capture, covered analytics reads and the saved cursor. See [the separate copy control](dashboard-analytics.md#pause-older-history-preparation). It defaults to true and does not tune database memory or storage.
 

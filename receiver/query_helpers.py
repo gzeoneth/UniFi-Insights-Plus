@@ -177,6 +177,7 @@ def build_log_query(
     protocol: Optional[str] = None,
     filter_rules: Optional[str] = None,
     exclude_groups: Optional[str] = None,
+    *, security_predicates=None,
 ) -> tuple[str, list]:
     """Build WHERE clause and params from filters."""
     conditions = []
@@ -341,11 +342,11 @@ def build_log_query(
         conditions.append(f"({' OR '.join(vpn_parts)})")
 
     from field_filters import append_exclusions, compile_filters
-    extra_conditions, extra_params = compile_filters(filter_rules)
+    extra_conditions, extra_params = compile_filters(filter_rules, security_predicates=security_predicates)
     conditions.extend(extra_conditions)
     params.extend(extra_params)
     where = " AND ".join(conditions) if conditions else "1=1"
-    return append_exclusions(where, params, exclude_groups)
+    return append_exclusions(where, params, exclude_groups, security_predicates=security_predicates)
 
 
 def _escape_like(value: str) -> str:
@@ -354,6 +355,19 @@ def _escape_like(value: str) -> str:
 
 
 # ── Device-name SQL fragments ────────────────────────────────────────────────
+
+# A page, detail dialog and export must resolve the same labels even when
+# several inventory records have identical recency (including NULL). Prefer
+# explicit device names over fallback fields and use a stable byte ordering.
+CLIENT_NAME_ORDER = (
+    'last_seen DESC NULLS LAST, device_name COLLATE "C" ASC NULLS LAST, '
+    'hostname COLLATE "C" ASC NULLS LAST, oui COLLATE "C" ASC NULLS LAST'
+)
+DEVICE_NAME_ORDER = (
+    'updated_at DESC NULLS LAST, device_name COLLATE "C" ASC NULLS LAST, '
+    'model COLLATE "C" ASC NULLS LAST'
+)
+
 
 def device_name_client_lateral(ip_expr: str, alias: str = 'c', recency_expr: Optional[str] = None) -> str:
     """LATERAL join for latest unifi_clients row by IP.
@@ -367,7 +381,7 @@ def device_name_client_lateral(ip_expr: str, alias: str = 'c', recency_expr: Opt
     return (f"LEFT JOIN LATERAL ("
             f"    SELECT device_name, hostname, oui"
             f"    FROM unifi_clients WHERE ip = {ip_expr}{recency}"
-            f"    ORDER BY last_seen DESC NULLS LAST LIMIT 1"
+            f"    ORDER BY {CLIENT_NAME_ORDER} LIMIT 1"
             f") {alias} ON true")
 
 
@@ -380,7 +394,7 @@ def device_name_device_lateral(ip_expr: str, alias: str = 'd') -> str:
     return (f"LEFT JOIN LATERAL ("
             f"    SELECT device_name, model"
             f"    FROM unifi_devices WHERE ip = {ip_expr}"
-            f"    ORDER BY updated_at DESC NULLS LAST LIMIT 1"
+            f"    ORDER BY {DEVICE_NAME_ORDER} LIMIT 1"
             f") {alias} ON true")
 
 

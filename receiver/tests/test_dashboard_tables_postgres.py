@@ -15,6 +15,7 @@ from uuid import uuid4
 import pytest
 
 from ip_identity import IdentityConfig
+from tests.test_dashboard_store_postgres import dashboard_store_db
 
 
 CUTOFF = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -228,6 +229,140 @@ def test_top_ten_and_independent_metadata_maxima_are_unchanged(pg_tables):
     peer=next(row for row in result['top_threat_ips'] if row['ip']=='198.51.100.100')
     assert (peer['country'],peer['asn'],peer['city'],peer['rdns'],peer['threat_categories'])==(
         'ZZ','Zeta','Zeta','z.example.test',['z'])
+
+
+def checked_window(connection, module, scope, window=None):
+    """Compare direct and incremental ranks without relying on wall clock time."""
+    from psycopg2.extras import RealDictCursor
+    from dashboard_windows import Window
+    from unittest.mock import patch
+
+    if window is None:
+        start, end = CUTOFF + timedelta(minutes=15), CUTOFF + timedelta(hours=24)
+        visibility = (scope[0].replace('timestamp >= %s', 'TRUE', 1), scope[1][1:])
+        window = Window(start, end, CUTOFF, visibility, (uuid4(),))
+    with connection.cursor(cursor_factory=RealDictCursor) as cur:
+        direct = module._query_dashboard_tables(cur, CUTOFF, scope=scope)
+        with patch('dashboard_windows.window_for', return_value=window):
+            for _ in range(2):
+                current = module._query_dashboard_tables(cur, CUTOFF, scope=scope)
+                assert current == direct
+    connection.commit()
+    return direct, window
+
+
+def test_merged_top_ten_preserves_lower_ranked_groups_and_escaped_values(pg_tables):
+    connection, module = pg_tables
+    scope = ('timestamp >= %s', [CUTOFF])
+    shared = "comma, apostrophe' braces{} quote\" backslash\\ line\n網絡"
+    for stamp, base in ((CUTOFF, 0), (CUTOFF + timedelta(minutes=15), 10)):
+        for index in range(10):
+            add(connection, 10, service_name=f'service-{base + index}', timestamp=stamp)
+        add(connection, 5, service_name=shared, timestamp=stamp, threat_score=96,
+            remote_ip='2001:db8::1/64', threat_categories=[shared, 'NULL', '', None])
+    add(connection, 4, timestamp=CUTOFF+timedelta(days=1), service_name=shared,
+        remote_ip='2001:db8::1/64', threat_score=85, threat_categories=[])
+    add(connection, 20, timestamp=CUTOFF-timedelta(microseconds=1), service_name='outside')
+    result, window = checked_window(connection, module, scope)
+    assert result['top_allowed_services'][0] == {'service_name': shared, 'count': 14}
+    assert result['top_threat_ips'][0]['threat_categories'] == [shared, 'NULL', '', None]
+    assert result['top_threat_ips'][0]['count'] == 14
+    assert all(window.lookup(part) for part in ('dimensions', 'addresses', 'threats'))
+
+
+def test_merged_groups_apply_current_exclusions_inventory_and_threat_metadata(pg_tables, monkeypatch):
+    connection, module = pg_tables
+    add(connection, 10, rule_name='Hidden', threat_score=95)
+    add(connection, 7, rule_name='Hidden', event_source='unifi_ips', threat_score=78)
+    add(connection, 4, rule_name='Show', threat_score=75,
+        remote_ip='198.51.100.20/24', dst_ip='198.51.100.20/24', threat_categories=[])
+    add(connection, 2, rule_name='Show', src_ip='2001:db8::2', rule_action='block')
+    groups = [{'conditions': [{'field': 'rule_name_exact', 'operator': 'include', 'value': 'Hidden'}]}]
+    scope = module._stats_scope(CUTOFF, json.dumps(groups))
+    before, window = checked_window(connection, module, scope)
+    assert [r['count'] for r in before['top_threat_ips']] == [7, 4]
+    with connection.cursor() as cur:
+        cur.execute("INSERT INTO ip_threats VALUES('198.51.100.20', ARRAY['fresh'])")
+        cur.execute("INSERT INTO unifi_clients(ip,device_name,last_seen) "
+                    "SELECT src_ip, 'Updated label', timestamp FROM logs "
+                    "WHERE rule_name='Hidden' LIMIT 1")
+    connection.commit()
+    # The edge and inventory can change without invalidating the interior.
+    add(connection, 4, timestamp=CUTOFF+timedelta(days=1), threat_score=90,
+        geo_country='AA', asn_name='Zeta', rdns='peer.example.test')
+    monkeypatch.setattr(module, 'get_wan_ips_from_config', lambda db: ['2001:db8::2'])
+    after, _ = checked_window(connection, module, scope, window)
+    assert not after['top_blocked_ips']
+    assert after['top_active_internal_ips'][0]['device_name'] == 'Updated label'
+    peer = after['top_threat_ips'][0]
+    assert (peer['count'], peer['country'], peer['asn'], peer['threat_categories']) == (
+        11, 'ZZ', 'Zeta', ['fresh'])
+    assert after['top_threat_ips'][1]['threat_categories'] == []
+
+
+@pytest.mark.parametrize('limit', ['_MAX_GROUPS', '_MAX_GROUP_BYTES', '_MAX_PAYLOAD_BYTES'])
+def test_rank_cache_overflow_falls_back_per_part(pg_tables, monkeypatch, limit):
+    connection, module = pg_tables
+    for index in range(4):
+        add(connection, 1, service_name=f'service-{index}')
+    monkeypatch.setattr('dashboard_tables.' + limit, 70 if limit == '_MAX_PAYLOAD_BYTES' else 2)
+    _, window = checked_window(connection, module, ('timestamp >= %s', [CUTOFF]))
+    assert window.lookup('dimensions') is False
+    assert window.lookup('threats')
+
+
+def test_reuse_on_real_projection_tracks_late_events_and_enrichment(dashboard_store_db, monkeypatch):
+    from psycopg2.extras import RealDictCursor
+    from dashboard_source import choose_dashboard_source
+    from dashboard_tables import ADDRESSES, DIMENSIONS, THREATS
+    from dashboard_windows import window_for
+
+    monkeypatch.setenv('DASHBOARD_ANALYTICS_ENABLED', 'true')
+    monkeypatch.setenv('DASHBOARD_WINDOWS_ENABLED', 'true')
+    db = dashboard_store_db
+    # The store fixture has no classification function. Its example IPs
+    # below are all treated as external for this merge-equivalence check.
+    db.execute('''CREATE FUNCTION is_public_inet(addr inet) RETURNS boolean
+                  LANGUAGE SQL IMMUTABLE AS $$ SELECT addr IS NOT NULL $$''')
+    db.install()
+    db.finish()
+    conn = db.connect()
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=2)
+    mid = now - timedelta(hours=1)
+    ident = db.add(timestamp=mid, threat_score=88, threat_categories=['first'])
+    db.add(timestamp=cutoff, threat_score=55, geo_country='AA')
+    db.add(timestamp=now + timedelta(hours=1), rule_action='block')
+    scope = ('timestamp >= %s', [cutoff])
+
+    def check():
+        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            source, projected = choose_dashboard_source(cur, cutoff, None)
+            window = window_for(cur, cutoff, projected, source=source)
+            assert window is not None
+            for ranking, extra in ((DIMENSIONS, []), (ADDRESSES, [WAN, [], WAN, cutoff]), (THREATS, [WAN])):
+                expected = ranking.execute(cur, scope, 'logs', extra, None)
+                for _ in range(2):
+                    assert ranking.execute(cur, projected, source, extra, window) == expected
+                assert window.lookup(ranking.part)
+            return window.key
+
+    first = check()
+    db.execute("UPDATE logs SET threat_score=99, service_name='Edited' WHERE id=%s", [ident])
+    second = check()
+    assert first != second
+    db.add(timestamp=mid, log_type='dns', dns_query='late.example.test')
+    assert check() != second
+
+
+def test_empty_history_reuses_no_events_and_reads_new_edges(pg_tables):
+    connection, module = pg_tables
+    scope = ('timestamp >= %s', [CUTOFF])
+    before, window = checked_window(connection, module, scope)
+    assert all(not rows for rows in before.values())
+    add(connection, 5, timestamp=CUTOFF, threat_score=80)
+    after, _ = checked_window(connection, module, scope, window)
+    assert after['top_threat_ips'][0]['count'] == 5
 
 
 @pytest.mark.skipif(os.environ.get('RUN_DASHBOARD_TABLE_BENCHMARK')!='1',reason='opt-in synthetic PostgreSQL benchmark')

@@ -300,7 +300,8 @@ class TestDeviceNameClientLateral:
         assert 'LEFT JOIN LATERAL' in sql
         assert 'unifi_clients' in sql
         assert 'ip = t.src_ip' in sql
-        assert 'ORDER BY last_seen DESC NULLS LAST LIMIT 1' in sql
+        assert 'ORDER BY last_seen DESC NULLS LAST, device_name' in sql
+        assert 'LIMIT 1' in sql
         assert ') c ON true' in sql
 
     def test_custom_alias(self):
@@ -329,7 +330,8 @@ class TestDeviceNameDeviceLateral:
         assert 'LEFT JOIN LATERAL' in sql
         assert 'unifi_devices' in sql
         assert 'ip = t.src_ip' in sql
-        assert 'ORDER BY updated_at DESC NULLS LAST LIMIT 1' in sql
+        assert 'ORDER BY updated_at DESC NULLS LAST, device_name' in sql
+        assert 'LIMIT 1' in sql
         assert ') d ON true' in sql
 
     def test_custom_alias(self):
